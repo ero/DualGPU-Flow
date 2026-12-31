@@ -64,5 +64,10 @@ bool own_call();
 // on the next present (the format can change in that resize). No-op otherwise.
 void bridge_chain_resized();
 
+// v0.7.9: when true, kBlitPSHLSL converts scRGB linear FP16 (fmt=10) -> 10-bit HDR10 ST.2084 PQ
+// (R10G10B10A2_UNORM, ColorSpace=12) on GPU 1, so ChainColorSpace=auto requests 12 instead of 1.
+void set_scrgb_to_pq10(bool on);
+bool scrgb_to_pq10();
+
 } // namespace chain
 } // namespace mgpu

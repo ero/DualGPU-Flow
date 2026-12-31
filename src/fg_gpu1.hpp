@@ -118,6 +118,19 @@ int ui_set(int what, int value);
 // R399 (FGAhead): what = 6 in ui_get / ui_set (on = the file's own 1 or 2).
 // R400: what = 7 FGSkipJump, 8 FGGameClock (on = the file's own value; 3 and 1 when the file never said).
 // R401: what = 9 FGPhase (on = the file's own 67 or 75; 75 when the file never said).
+
+// Live Numpad controls: Numpad + / - (1x-6x), Numpad / (iGPU mode) / Numpad * (GTX mode).
+unsigned live_mult();
+bool     live_igpu_mode();
+bool     in_3d_gameplay();
+bool     menu_guard_enabled();
+void     set_menu_guard_enabled(bool on);
+unsigned hotkey_step_mult(int delta);
+bool     hotkey_set_target(bool igpu);
+unsigned long long real_handoff_count();
+bool     ingame_fg_conflict();
+bool     xess3_want_enable();
+void     current_mv_scale(float &sx, float &sy);
 // R395 (FGDisplayCheck=1): what = 4 in ui_get / ui_set. ui_display_check: 0 nothing to say, 1 frame generation is off
 // because the display cannot show 2x, 2.. the multiplier it was lowered to. disp / would: frames a second.
 int ui_display_check(int *disp, int *would);

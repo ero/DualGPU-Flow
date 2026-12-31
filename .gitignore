@@ -9,3 +9,14 @@ build/
 # the workspace rather than /tmp: MSYS path translation on Windows runners
 # makes /tmp unreliable for curl/tar arguments.
 _dl/
+
+# Local DP4a training venv, Python caches, raw PyTorch checkpoints & micro-benchmark scratch binaries
+tools/.venv/
+tools/__pycache__/
+tools/*.cso
+tools/*.obj
+tools/*.exe
+models/*/*.pt
+models/statfusion_v2/
+models/statfusion_v2_1/
+assets/xess302/

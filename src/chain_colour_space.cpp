@@ -16,6 +16,7 @@
 #include <cwchar>
 
 #include "diag.hpp"
+#include "gpu1_context.hpp"
 
 namespace mgpu {
 namespace chain {
@@ -36,6 +37,7 @@ std::atomic<int> g_game_cs{0};                 // R353: 0 unknown .. 4 HLG (see 
 std::atomic<int> g_auto{0};
 std::atomic<int> g_acted{0};
 std::atomic<int> g_set{-1};
+std::atomic<int> g_scrgb_to_pq10{0};
 std::atomic<int> g_test_s{0};
 std::atomic<unsigned long long> g_test_t0{0ull};
 // True on the calling thread while this file is inside SetColorSpace1 on the BRIDGE chain. ReShade's
@@ -148,7 +150,10 @@ bool checked_set(IDXGISwapChain3 *sc3, int requested) {
     else
         mgpu::diag::error(line);
     if (SUCCEEDED(shr))
+    {
         g_set.store(requested, std::memory_order_relaxed);   // R369
+        mgpu::gpu1::dcomp_recommit_after_colorspace(sc3);    // v0.7.9: ensure DWM updates visual colour space
+    }
     return SUCCEEDED(shr);
 }
 
@@ -188,8 +193,9 @@ void apply_colour_space(IDXGISwapChain3 *sc3) {
                  "not called, the chain keeps its default (sRGB gamma 2.2).");
             return;
         }
-        if (g == 2) requested = 1;        // DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 (scRGB linear)
-        else if (g == 3) requested = 12;  // DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 (HDR10 PQ)
+        const bool pq_conv = (g_scrgb_to_pq10.load(std::memory_order_relaxed) != 0);
+        if (g == 2) requested = pq_conv ? 12 : 1; // scRGB FP16 -> HDR10 PQ10 (12) or native scRGB (1)
+        else if (g == 3) requested = 12;          // DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 (HDR10 PQ)
         else {
             snprintf(al, sizeof al,
                      "[MGPU][H1][R353] ChainColorSpace=auto: the game's chain colour space is %s - "
@@ -236,8 +242,9 @@ void follow_game_colour_space(IDXGISwapChain3 *sc3) {
     static const char *const name[5] = { "not known", "sRGB", "scRGB linear (FP16)", "HDR10 ST.2084", "HDR10 HLG" };
     char l[360] = {};
     int requested = -1;
-    if (g == 2) requested = 1;         // DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
-    else if (g == 3) requested = 12;   // DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+    const bool pq_conv = (g_scrgb_to_pq10.load(std::memory_order_relaxed) != 0);
+    if (g == 2) requested = pq_conv ? 12 : 1; // v0.7.9: scRGB -> 10-bit HDR10 PQ (12) when shader converts, else native scRGB (1)
+    else if (g == 3) requested = 12;          // DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
     else if (g == 1) {
         if (set <= 0)
             return;                    // the chain is at sRGB already: no call, no line (as before R369)
@@ -270,6 +277,16 @@ bool own_call() { return t_own_call; }
 void bridge_chain_resized() {
     if (g_auto.load(std::memory_order_relaxed) != 0)
         g_acted.store(-1, std::memory_order_relaxed);
+}
+
+void set_scrgb_to_pq10(bool on) {
+    g_scrgb_to_pq10.store(on ? 1 : 0, std::memory_order_relaxed);
+    if (g_auto.load(std::memory_order_relaxed) != 0)
+        g_acted.store(-1, std::memory_order_relaxed);
+}
+
+bool scrgb_to_pq10() {
+    return g_scrgb_to_pq10.load(std::memory_order_relaxed) != 0;
 }
 
 void note_game_colour_space(int code) {

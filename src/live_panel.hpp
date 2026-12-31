@@ -41,9 +41,11 @@ namespace mgpu::live_panel
     void note_runtime(reshade::api::effect_runtime *runtime, bool is_game);
     void runtime_destroyed(reshade::api::effect_runtime *runtime);
 
-    // The panel's state (1 = up on the neural layer).
+    // The panel's state (1 = ReShade overlay up on the neural layer).
     bool live();
     void set_live(bool up);
+    // True when EITHER ReShade overlay (Home) OR the Dual-GPU FrameWarp menu (Numpad 0) is open.
+    bool menu_interactive();
 
     // The GPU 1 runtime to open the overlay on: the windowless one, or
     // `fallback` (R158's bridge slot) before it has been seen.
@@ -56,4 +58,11 @@ namespace mgpu::live_panel
     // The game chain's present, on its own thread. Blocks the game's input for
     // the next frame while the panel is live AND being drawn (R293).
     void block_game_input(reshade::api::effect_runtime *game_runtime);
+
+    // Bridge overlay HWND, direct native Win32 mouse events, and wheel delta for Gpu1Upscale=1 live panel.
+    void set_bridge_hwnd(void *hwnd);
+    void add_wheel(float delta);
+    void note_bridge_mouse_move(int x, int y, unsigned btn_mask);
+    void note_bridge_mouse_btn(int btn_idx, bool down, int x, int y);
+    void note_bridge_mouse_capture_lost();
 }

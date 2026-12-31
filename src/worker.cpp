@@ -43,6 +43,9 @@
 #include "diag.hpp"
 #include "gpu1_context.hpp"
 #include "fg_gpu1.hpp"   // R341
+#include "live_panel.hpp"
+#include "menu_mouse.hpp"
+#include "telemetry_warp.hpp"
 #include "panel_simple.hpp"   // the simple-panel hotkey below
 #include "startup_trace.hpp"   // R313
 #include "worker.hpp"
@@ -151,9 +154,122 @@ namespace
     // failure in the log" true.
     LRESULT CALLBACK bridge_wndproc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
     {
-        (void)wParam; (void)lParam;
         switch (msg)
         {
+        case WM_NCHITTEST:
+            if (mgpu::live_panel::menu_interactive() || mgpu::menu_mouse::active())
+                return HTCLIENT;
+            return DefWindowProcW(hWnd, msg, wParam, lParam);
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+        case WM_SETCURSOR:
+            if (LOWORD(lParam) == HTCLIENT)
+            {
+                if (mgpu::live_panel::menu_interactive() || mgpu::fg::in_3d_gameplay())
+                {
+                    // Hide OS arrow during our ImGui overlay AND during active 3D gameplay (stops wandering cursor!)
+                    SetCursor(nullptr);
+                    return TRUE;
+                }
+                CURSORINFO ci{};
+                ci.cbSize = sizeof(ci);
+                if (GetCursorInfo(&ci) != FALSE && (ci.flags & CURSOR_SHOWING) != 0 && ci.hCursor != nullptr)
+                {
+                    // v0.7.6: Never let Windows' spinning loading cursor (IDC_WAIT / IDC_APPSTARTING)
+                    // stick on our 2560x1440 bridge window after upscale transitions! Preserve real
+                    // game cursors (e.g. Witcher gauntlet, Cyberpunk reticle), replace spinners with arrow.
+                    static const HCURSOR kWaitCur = LoadCursorW(nullptr, IDC_WAIT);
+                    static const HCURSOR kBusyCur = LoadCursorW(nullptr, IDC_APPSTARTING);
+                    static const HCURSOR kArrowCur = LoadCursorW(nullptr, IDC_ARROW);
+                    HCURSOR use_cur = (ci.hCursor == kWaitCur || ci.hCursor == kBusyCur) ? kArrowCur : ci.hCursor;
+                    SetCursor(use_cur);
+                    return TRUE;
+                }
+                // Game hid the cursor (3D gameplay or closing TAB radial menu) -> keep cursor cleanly hidden!
+                SetCursor(nullptr);
+                return TRUE;
+            }
+            return DefWindowProcW(hWnd, msg, wParam, lParam);
+        case WM_MOUSEMOVE:
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONUP:
+        case WM_LBUTTONDBLCLK:
+        case WM_RBUTTONDOWN:
+        case WM_RBUTTONUP:
+        case WM_RBUTTONDBLCLK:
+        case WM_MBUTTONDOWN:
+        case WM_MBUTTONUP:
+        case WM_XBUTTONDOWN:
+        case WM_XBUTTONUP:
+            if (mgpu::live_panel::menu_interactive())
+            {
+                const int bx = (int)(short)LOWORD(lParam);
+                const int by = (int)(short)HIWORD(lParam);
+                if (msg == WM_MOUSEMOVE)
+                {
+                    unsigned bm = 0u;
+                    if (wParam & MK_LBUTTON) bm |= 1u;
+                    if (wParam & MK_RBUTTON) bm |= 2u;
+                    if (wParam & MK_MBUTTON) bm |= 4u;
+                    mgpu::live_panel::note_bridge_mouse_move(bx, by, bm);
+                }
+                else if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK)
+                {
+                    SetCapture(hWnd);
+                    mgpu::live_panel::note_bridge_mouse_btn(0, true, bx, by);
+                }
+                else if (msg == WM_LBUTTONUP)
+                {
+                    if (GetCapture() == hWnd) ReleaseCapture();
+                    mgpu::live_panel::note_bridge_mouse_btn(0, false, bx, by);
+                }
+                else if (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONDBLCLK)
+                {
+                    mgpu::live_panel::note_bridge_mouse_btn(1, true, bx, by);
+                }
+                else if (msg == WM_RBUTTONUP)
+                {
+                    mgpu::live_panel::note_bridge_mouse_btn(1, false, bx, by);
+                }
+                else if (msg == WM_MBUTTONDOWN)
+                {
+                    mgpu::live_panel::note_bridge_mouse_btn(2, true, bx, by);
+                }
+                else if (msg == WM_MBUTTONUP)
+                {
+                    mgpu::live_panel::note_bridge_mouse_btn(2, false, bx, by);
+                }
+                return 0;
+            }
+            if (mgpu::menu_mouse::active())
+            {
+                const int bx = (int)(short)LOWORD(lParam);
+                const int by = (int)(short)HIWORD(lParam);
+                int gx = 0, gy = 0;
+                HWND gh = nullptr;
+                if (mgpu::menu_mouse::map_bridge_to_game_client(bx, by, gx, gy, gh))
+                    PostMessageW(gh, msg, wParam, MAKELPARAM(gx, gy));
+                return 0;
+            }
+            return DefWindowProcW(hWnd, msg, wParam, lParam);
+        case WM_CAPTURECHANGED:
+            mgpu::live_panel::note_bridge_mouse_capture_lost();
+            return 0;
+        case WM_MOUSEWHEEL:
+            if (mgpu::live_panel::menu_interactive())
+            {
+                mgpu::live_panel::add_wheel((float)GET_WHEEL_DELTA_WPARAM(wParam) / (float)WHEEL_DELTA);
+                return 0;
+            }
+            if (mgpu::menu_mouse::active())
+            {
+                int gx = 0, gy = 0;
+                HWND gh = nullptr;
+                if (mgpu::menu_mouse::map_bridge_to_game_client(0, 0, gx, gy, gh))
+                    PostMessageW(gh, msg, wParam, lParam);
+                return 0;
+            }
+            return 0;
         case WM_CLOSE:
             mgpu::diag::info("[MGPU][T4] WM_CLOSE - the bridge window was closed by the user; "
                              "signalling bridge shutdown (the game is not affected)");
@@ -392,14 +508,13 @@ namespace
         char t[220];
         if (!st.armed)
             snprintf(t, sizeof t,
-                     "MGPU Bridge (GPU 1) - NOT ARMED - press CTRL+ALT+F10 in gameplay "
-                     "| D3D12 only");
+                     "DualGPU Flow (GPU 1) - STANDBY - [,] Fullscreen / [Num 0] Menu / [Num 1] Guide");
         else if (st.summarised)
             snprintf(t, sizeof t,
-                     "MGPU Bridge (GPU 1) - finished, ran to its bound | D3D12 only");
+                     "DualGPU Flow (GPU 1) - finished, ran to its bound | StatFusion-DP4a");
         else
             snprintf(t, sizeof t,
-                     "MGPU Bridge (GPU 1) - armed | x%u | neural %s | %llu frames | D3D12 only",
+                     "DualGPU Flow (GPU 1) - armed | x%u | neural %s | %llu frames | [,] Toggle",
                      st.passes, st.neural ? (st.nr_ok ? "ON" : "requested") : "off",
                      (unsigned long long)st.consumed);
 
@@ -517,6 +632,14 @@ namespace
 
         if (have_device)
         {
+            // v0.6.1: Pin the bridge thread to Per-Monitor-V2 DPI awareness BEFORE creating
+            // our DirectComposition HWND so Windows DWM NEVER applies 125%/150% DPI zoom/crop!
+            {
+                using pfn_set_dpi = HANDLE(WINAPI *)(HANDLE);
+                if (auto fn = reinterpret_cast<pfn_set_dpi>(
+                        GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetThreadDpiAwarenessContext")))
+                    (void)fn(reinterpret_cast<HANDLE>(static_cast<INT_PTR>(-4)));
+            }
             // Requirement 1: register the window class on the bridge thread,
             // hInstance = the add-on's own HMODULE (not the game's).
             WNDCLASSEXW wc{};
@@ -649,9 +772,13 @@ namespace
                 // where auto asks QueryDisplayConfig whether one display source
                 // is driving two targets.
                 DWORD ex_style = 0;
-                if (mgpu::gpu1::window_no_activate())
+                const bool upscale_overlay =
+                    mgpu::gpu1::gpu1_upscale_mode() && !mgpu::gpu1::dcomp_overlay_mode();
+                if (mgpu::gpu1::window_no_activate() || upscale_overlay)
                 {
                     ex_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+                    if (upscale_overlay)
+                        ex_style |= WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOPMOST | 0x00200000L; /* WS_EX_NOREDIRECTIONBITMAP */
                     mgpu::diag::info("[MGPU][T4] the bridge window is created "
                                      "WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW. It will not take "
                                      "foreground from the game when clicked and will not appear "
@@ -665,7 +792,7 @@ namespace
                 hwnd = CreateWindowExW(
                     ex_style,
                     class_name_w,
-                    L"MGPU Bridge (GPU 1) - starting | D3D12 only",
+                    L"DualGPU Flow (GPU 1) - StatFusion-DP4a starting | [,] Fullscreen | [Num 1] Guide",
                     wnd_style,
                     place.x, place.y,
                     width, height,
@@ -699,6 +826,8 @@ namespace
                              (unsigned)tid);
                     mgpu::diag::info(line);
                     pump = true;
+                    mgpu::live_panel::set_bridge_hwnd(hwnd);
+                    mgpu::menu_mouse::install(tid);
                     if (mgpu::strace::on()) { char d[64]; snprintf(d, sizeof d, "bridge hwnd=0x%p 1280x720", (void *)hwnd); mgpu::strace::ev(mgpu::strace::R_BT, "window-created", d); }   // R313
 
                     // T5 (section 09): show the window without stealing
@@ -732,10 +861,17 @@ namespace
                     const double r313_s0 = mgpu::strace::now_ms();
                     const bool r313_mode = mgpu::gpu1::dcomp_overlay_mode_settled(2000u);
                     if (mgpu::strace::on()) { char d[96]; snprintf(d, sizeof d, "mode=%d, settled in %.1f ms on this thread", r313_mode ? 1 : 0, mgpu::strace::now_ms() - r313_s0); mgpu::strace::ev(mgpu::strace::R_BT, "mode-settled", d); }   // R313
-                    if (!r313_mode)
+                    const bool want_start_show = !r313_mode &&
+                        (!mgpu::gpu1::gpu1_upscale_mode() || mgpu::gpu1::bridge_output_active());
+                    if (want_start_show)
                     {
                         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                         if (mgpu::strace::on()) mgpu::strace::ev(mgpu::strace::R_BT, "window-shown", "mode 0: ShowWindow(SW_SHOWNOACTIVATE)");
+                    }
+                    else if (!r313_mode)
+                    {
+                        ShowWindow(hwnd, SW_HIDE);
+                        mgpu::diag::info("[MGPU][UPSCALE] Standby (BridgeAutoStart=0): GPU-1 bridge window starts hidden — press [,] to auto-focus & upscale!");
                     }
                     else
                     {
@@ -784,7 +920,7 @@ namespace
                             const bool k_u = RegisterHotKey(nullptr, MGPU_HOTKEY_INT_UP,
                                                 MOD_CONTROL | MOD_ALT, VK_F11) != FALSE;
                             const bool k_p =
-                                mgpu::gpu1::dcomp_overlay_mode() &&
+                                (mgpu::gpu1::dcomp_overlay_mode() || mgpu::gpu1::gpu1_upscale_mode()) &&
                                 RegisterHotKey(nullptr, MGPU_HOTKEY_PEEK,
                                     MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_F6) != FALSE;
                             // Registered independently of the peek key, like every other
@@ -990,6 +1126,13 @@ namespace
         bool removed_logged = false;
         bool r313_fallback_written = false;   // R313 DcompSafeMode=3
         unsigned long long frame = 0;   // T5: completed presents
+        bool fg_hidden_by_alttab = false;
+        bool peek_hidden = (mgpu::gpu1::gpu1_upscale_mode() && !mgpu::gpu1::dcomp_overlay_mode())
+            ? !mgpu::gpu1::bridge_output_active()
+            : false;
+        bool cursor_clipped = false;
+        ULONGLONG last_clip_ms = 0;
+        ULONGLONG last_fit_ms = 0;
 
         // P7.10: AutoArm. Off unless mgpu.ini says otherwise, so every
         // published measurement's conditions are the shipped default and a
@@ -1071,7 +1214,36 @@ namespace
                     // owns the composition objects. Unreachable in mode 0 -
                     // the key is not registered there.
                     if (m.message == WM_HOTKEY && m.wParam == MGPU_HOTKEY_PEEK)
-                    { (void)mgpu::gpu1::dcomp_peek_toggle(); continue; }
+                    {
+                        if (mgpu::gpu1::dcomp_overlay_mode())
+                        {
+                            (void)mgpu::gpu1::dcomp_peek_toggle();
+                        }
+                        else if (mgpu::gpu1::gpu1_upscale_mode() && hwnd != nullptr)
+                        {
+                            const bool now_active = mgpu::gpu1::toggle_bridge_output();
+                            peek_hidden = !now_active;
+                            mgpu::gpu1::dcomp_set_visible(now_active);
+                            ShowWindow(hwnd, now_active ? SW_SHOWNOACTIVATE : SW_HIDE);
+                            if (now_active)
+                                mgpu::gpu1::sync_overlay_monitor_fit(hwnd, true);
+                            mgpu::diag::info(now_active
+                                ? "[MGPU][UPSCALE] CTRL+ALT+F6 peek: GPU-1 bridge overlay RESTORED"
+                                : "[MGPU][UPSCALE] CTRL+ALT+F6 peek: GPU-1 bridge overlay HIDDEN");
+                        }
+                        else if (hwnd != nullptr)
+                        {
+                            peek_hidden = !peek_hidden;
+                            ShowWindow(hwnd, peek_hidden ? SW_HIDE : SW_SHOWNOACTIVATE);
+                            if (!peek_hidden)
+                                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                            mgpu::diag::info(peek_hidden
+                                ? "[MGPU][UPSCALE] CTRL+ALT+F6 peek: GPU-1 bridge window HIDDEN"
+                                : "[MGPU][UPSCALE] CTRL+ALT+F6 peek: GPU-1 bridge window RESTORED");
+                        }
+                        continue;
+                    }
                     // The panel draws its next frame from the flag, so this is immediate and
                     // needs neither a restart nor the panel to be open. R330 (F1): toggle() only
                     // flips PanelSimple; the layout is never touched from this thread. Like
@@ -1440,6 +1612,186 @@ namespace
                 // (two relaxed loads when nothing is pending), and the trace's per-pass
                 // sample + stop detection (one relaxed load when off).
                 mgpu::gpu1::dcomp_apply_pending();
+                if (hwnd != nullptr && mgpu::gpu1::gpu1_upscale_mode() && !mgpu::gpu1::dcomp_overlay_mode())
+                {
+                    static bool bridge_menu_opaque = false;
+                    static HWND last_clip_hwnd = nullptr;
+                    auto set_bridge_opaque = [&](bool opaque) {
+                        LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                        // v0.7.4: On Win11, WS_EX_LAYERED without SetLayeredWindowAttributes keeps
+                        // a WS_EX_NOREDIRECTIONBITMAP window click-through even without WS_EX_TRANSPARENT!
+                        // Clear BOTH WS_EX_TRANSPARENT and WS_EX_LAYERED when opaque (keep WS_EX_NOREDIRECTIONBITMAP!).
+                        LONG_PTR nx = opaque
+                            ? (ex & ~(WS_EX_TRANSPARENT | WS_EX_LAYERED))
+                            : (ex | WS_EX_TRANSPARENT | WS_EX_LAYERED);
+                        if (nx != ex)
+                        {
+                            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, nx);
+                            SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                        }
+                    };
+                    HWND game_hwnd = (HWND)mgpu::gpu1::dcomp_game_hwnd();
+                    auto recenter_and_focus_game = [](HWND gh) {
+                        if (gh == nullptr || IsWindow(gh) == FALSE) return;
+                        if (IsIconic(gh) != FALSE) ShowWindow(gh, SW_RESTORE);
+                        RECT cr{};
+                        if (GetClientRect(gh, &cr) != FALSE && cr.right > cr.left && cr.bottom > cr.top)
+                        {
+                            POINT ctr{ (cr.left + cr.right) / 2, (cr.top + cr.bottom) / 2 };
+                            if (ClientToScreen(gh, &ctr) != FALSE)
+                                SetCursorPos(ctr.x, ctr.y);
+                        }
+                        SetForegroundWindow(gh);
+                    };
+                    static bool s_was_own_menu = false;
+                    // v1.1.0: Sync ',' Fullscreen Bridge & Upscale toggle (default standby OFF via BridgeAutoStart=0)
+                    const bool want_bridge_active = mgpu::gpu1::bridge_output_active();
+                    if (want_bridge_active == peek_hidden)
+                    {
+                        peek_hidden = !want_bridge_active;
+                        if (want_bridge_active)
+                        {
+                            recenter_and_focus_game(game_hwnd);
+                            fg_hidden_by_alttab = false;
+                            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                            mgpu::gpu1::sync_overlay_monitor_fit(hwnd, true);
+                            mgpu::gpu1::dcomp_set_visible(true);
+                            last_fit_ms = GetTickCount64();
+                            // v1.1.1: Arm immediately on first ',' toggle instead of waiting for standby frame count!
+                            if (!autoarm_done)
+                            {
+                                autoarm_done = true;
+                                mgpu::diag::info("[MGPU][HOTKEY] Fullscreen Bridge (,) -> immediate stream_request() arming!");
+                                mgpu::gpu1::stream_request();
+                            }
+                        }
+                        else
+                        {
+                            mgpu::menu_mouse::update(false, nullptr, nullptr);
+                            if (bridge_menu_opaque) { set_bridge_opaque(false); bridge_menu_opaque = false; }
+                            if (cursor_clipped) { ClipCursor(nullptr); cursor_clipped = false; last_clip_hwnd = nullptr; }
+                            if (mgpu::gpu1::dcomp_visual_rooted())
+                                mgpu::gpu1::dcomp_set_visible(false);
+                            ShowWindow(hwnd, SW_HIDE);
+                        }
+                    }
+                    HWND fg = GetForegroundWindow();
+                    DWORD fg_pid = 0;
+                    if (fg != nullptr) GetWindowThreadProcessId(fg, &fg_pid);
+                    const bool game_iconic = (game_hwnd != nullptr && IsIconic(game_hwnd) != FALSE);
+                    const bool fmt_mismatch = mgpu::gpu1::format_mismatch_paused();
+                    const bool game_focused = (fg != nullptr && fg_pid == GetCurrentProcessId() && !game_iconic && !fmt_mismatch);
+                    if (!game_focused || !want_bridge_active)
+                    {
+                        mgpu::menu_mouse::update(false, nullptr, nullptr);
+                        if (bridge_menu_opaque && !mgpu::live_panel::menu_interactive())
+                        {
+                            set_bridge_opaque(false);
+                            bridge_menu_opaque = false;
+                        }
+                        if (cursor_clipped) { ClipCursor(nullptr); cursor_clipped = false; last_clip_hwnd = nullptr; }
+                        if (!fg_hidden_by_alttab)
+                        {
+                            if (mgpu::gpu1::dcomp_visual_rooted())
+                                mgpu::gpu1::dcomp_set_visible(false);
+                            ShowWindow(hwnd, SW_HIDE);
+                            fg_hidden_by_alttab = true;
+                        }
+                    }
+                    else
+                    {
+                        const ULONGLONG now_fit_ms = GetTickCount64();
+                        if (fg_hidden_by_alttab)
+                        {
+                            fg_hidden_by_alttab = false;
+                            if (!peek_hidden)
+                            {
+                                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                                mgpu::gpu1::sync_overlay_monitor_fit(hwnd, true);
+                                mgpu::gpu1::dcomp_set_visible(true);
+                                last_fit_ms = now_fit_ms;
+                            }
+                        }
+                        else if (!peek_hidden && (now_fit_ms - last_fit_ms) >= 350ull)
+                        {
+                            mgpu::gpu1::sync_overlay_monitor_fit(hwnd, false);
+                            last_fit_ms = now_fit_ms;
+                        }
+                        if (mgpu::gpu1::dcomp_visual_rooted() && game_hwnd != nullptr)
+                        {
+                            mgpu::menu_mouse::update_rects(hwnd, game_hwnd);
+                            const bool own_menu = mgpu::live_panel::menu_interactive();
+                            // v1.1.3: On closing Num 0 / Num 1 / ReShade overlay, release ClipCursor,
+                            // recenter cursor INSIDE game_hwnd (1920x1080), and restore foreground focus
+                            // so the mouse never drifts onto the 2560x1440 desktop background!
+                            if (s_was_own_menu && !own_menu)
+                            {
+                                if (cursor_clipped) { ClipCursor(nullptr); cursor_clipped = false; last_clip_hwnd = nullptr; }
+                                recenter_and_focus_game(game_hwnd);
+                            }
+                            s_was_own_menu = own_menu;
+                            // v1.1.2: Never make bridge_hwnd opaque / show OS cursor during active 3D gameplay!
+                            const bool cvis = mgpu::twarp::cursor_showing() && !mgpu::fg::in_3d_gameplay();
+                            mgpu::menu_mouse::update(!own_menu && cvis, hwnd, game_hwnd);
+                            const bool remap_on = mgpu::menu_mouse::active();
+                            // v0.7.4: Always toggle bridge_hwnd WS_EX_TRANSPARENT on its OWNING bridge thread
+                            // for BOTH own_menu (Num 0) AND remap_on (OS cursor remap) so bridge_wndproc receives
+                            // 100% of native 1:1 WM_MOUSEMOVE / WM_LBUTTON* / SetCapture events!
+                            const bool want_opaque = own_menu || remap_on;
+                            if (want_opaque != bridge_menu_opaque)
+                            {
+                                set_bridge_opaque(want_opaque);
+                                bridge_menu_opaque = want_opaque;
+                            }
+
+                            // v0.7.1: NEVER spam ClipCursor() every 250 ms during 3D gameplay (fights OptiInput & game!).
+                            // Only clip while our interactive menu or OS-cursor 1440p->1080p remap is active, and release
+                            // cleanly on return to 3D gameplay so the game owns its raw mouse cursor 100% untouched!
+                            if (own_menu || remap_on)
+                            {
+                                HWND clip_target = hwnd;
+                                if (!cursor_clipped || clip_target != last_clip_hwnd)
+                                {
+                                    RECT cr{};
+                                    if (GetClientRect(clip_target, &cr) != FALSE && cr.right > cr.left && cr.bottom > cr.top)
+                                    {
+                                        POINT tl{cr.left, cr.top}, br{cr.right, cr.bottom};
+                                        if (ClientToScreen(clip_target, &tl) != FALSE && ClientToScreen(clip_target, &br) != FALSE)
+                                        {
+                                            RECT sr{tl.x, tl.y, br.x, br.y};
+                                            if (ClipCursor(&sr) != FALSE)
+                                            {
+                                                cursor_clipped = true;
+                                                last_clip_hwnd = clip_target;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            else if (cursor_clipped)
+                            {
+                                ClipCursor(nullptr);
+                                cursor_clipped = false;
+                                last_clip_hwnd = nullptr;
+                            }
+                        }
+                        else
+                        {
+                            mgpu::menu_mouse::update(false, nullptr, nullptr);
+                            if (bridge_menu_opaque && !mgpu::live_panel::menu_interactive())
+                            {
+                                set_bridge_opaque(false);
+                                bridge_menu_opaque = false;
+                            }
+                            if (cursor_clipped)
+                            {
+                                ClipCursor(nullptr);
+                                cursor_clipped = false;
+                                last_clip_hwnd = nullptr;
+                            }
+                        }
+                    }
+                }
                 mgpu::strace::bt_tick();
                 // R313 DcompSafeMode=3 fallback: the stop signature fired and the game's
                 // presents have stayed flat for DcompSafeFallbackMs -> the next launch
@@ -1461,6 +1813,14 @@ namespace
                     (void)mgpu::gpu1::ui_ini_write_word("DcompOverlay", "0");
                 }
                 mgpu::gpu1::stream_poll();
+                // v1.1.0: Keep GTX 1060 completely idle in Standby (BridgeAutoStart=0 / ',' OFF)
+                // so external tools like LSFG 4 get 100% GPU 1 headroom while waking up in <6 ms!
+                if (hwnd != nullptr && mgpu::gpu1::gpu1_upscale_mode() && !mgpu::gpu1::dcomp_overlay_mode() &&
+                    !mgpu::gpu1::bridge_output_active())
+                {
+                    Sleep(6);
+                    continue;
+                }
                 if (!mgpu::gpu1::stream_present_gate(4))
                     continue;
 
@@ -1597,8 +1957,8 @@ namespace
             UnregisterHotKey(nullptr, MGPU_HOTKEY_INT_DOWN);
             UnregisterHotKey(nullptr, MGPU_HOTKEY_INT_UP);
             UnregisterHotKey(nullptr, MGPU_HOTKEY_VIEW);
-            // V52: only ever registered in ghost mode.
-            if (mgpu::gpu1::dcomp_overlay_mode())
+            // V52 / Gpu1Upscale: registered in ghost mode or upscale overlay mode.
+            if (mgpu::gpu1::dcomp_overlay_mode() || mgpu::gpu1::gpu1_upscale_mode())
                 UnregisterHotKey(nullptr, MGPU_HOTKEY_PEEK);
             UnregisterHotKey(nullptr, MGPU_HOTKEY_SIMPLE);
             UnregisterHotKey(nullptr, MGPU_HOTKEY_SEAM_L);
@@ -1623,6 +1983,9 @@ namespace
 
         mgpu::gpu1::shutdown();
 
+        mgpu::menu_mouse::shutdown();
+        if (cursor_clipped) { ClipCursor(nullptr); cursor_clipped = false; }
+        mgpu::live_panel::set_bridge_hwnd(nullptr);
         if (hwnd != nullptr)
         {
             // DestroyWindow must be called from the thread that created the

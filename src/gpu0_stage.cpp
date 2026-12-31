@@ -42,6 +42,7 @@ UINT64           g_cts_freq = 0ull;
 unsigned long long g_sampled = 0ull;                  // last fence value sampled
 double   g_dma_sum = 0.0, g_dma_max = 0.0;
 unsigned g_dma_n = 0u;
+std::atomic<double> g_dma_live_ms{0.0};
 unsigned long long g_report_at = 1200ull;
 
 bool ini_path(wchar_t *path, size_t n)
@@ -113,6 +114,7 @@ void free_all()
     g_ring = 0u; g_slot_bytes = 0ull; g_last = 0ull;
     g_cts_freq = 0ull; g_sampled = 0ull;
     g_dma_sum = g_dma_max = 0.0; g_dma_n = 0u;
+    g_dma_live_ms.store(0.0, std::memory_order_relaxed);
     g_report_at = 1200ull;
 }
 
@@ -132,6 +134,8 @@ void dma_sample(ID3D12Fence *gfence)
     if (ms > 100.0) return;   // a stale or unwritten pair
     g_dma_sum += ms; ++g_dma_n;
     if (ms > g_dma_max) g_dma_max = ms;
+    const double prev = g_dma_live_ms.load(std::memory_order_relaxed);
+    g_dma_live_ms.store((prev > 0.0) ? (prev * 0.85 + ms * 0.15) : ms, std::memory_order_relaxed);
 }
 } // namespace
 
@@ -239,6 +243,11 @@ bool arm(ID3D12Device *gdev, ID3D12CommandQueue *gq, ID3D12Resource *gxfer,
 bool active()
 {
     return g_up.load(std::memory_order_relaxed);
+}
+
+double last_dma_ms()
+{
+    return g_dma_live_ms.load(std::memory_order_relaxed);
 }
 
 ID3D12Resource *dst(ID3D12Resource *gxfer)

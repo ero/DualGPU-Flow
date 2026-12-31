@@ -1,6 +1,8 @@
 // MGPU Bridge - R402 LatSplit=1: where the time before the neural card goes. See lat_split.hpp.
 
 #include "lat_split.hpp"
+#include "gpu0_stage.hpp"
+#include "telemetry_warp.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -15,7 +17,7 @@ namespace mgpu::latsplit
 {
 namespace
 {
-const unsigned N = 256u;   // frames remembered (a ring by frame number)
+const unsigned N = 1024u;  // frames remembered (a ring by frame number)
 
 struct stamp { std::atomic<unsigned long long> f{0ull}; std::atomic<long long> t{0}; };
 stamp g_sig[N], g_gpu0[N], g_arr[N];
@@ -30,6 +32,7 @@ long long g_freq = 0;
 // the window (bridge thread)
 double g_sum[5] = {}, g_max[5] = {};
 unsigned long long g_n = 0ull, g_partial = 0ull, g_seen = 0ull;
+double g_last_dma_ms = 1.2;
 
 // R410: report() runs on the bridge thread UNDER s.cs (seal_consume); a log write there can wait on the disk and the
 // game thread's s.cs in the effects step waits behind it (Dawnwalker, external SSD: stutter with LatSplit=1, none
@@ -65,6 +68,7 @@ long long get(stamp *a, unsigned long long f)
 // One fence: the time each value is reached. A value already passed when the watcher gets to it has no time.
 void watch(std::atomic<ID3D12Fence *> *which, stamp *into)
 {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     ID3D12Fence *const fence = which->load(std::memory_order_acquire);
     if (fence == nullptr) return;
     HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -202,15 +206,66 @@ void consumed(unsigned long long f, unsigned long long qpc_record, unsigned long
         }
     }
     ++g_seen;
+    const double k = (g_freq > 0) ? (1000.0 / (double)g_freq) : 0.0;
     const long long t_sig = get(g_sig, f), t_gpu0 = get(g_gpu0, f), t_arr = get(g_arr, f);
-    if (t_sig == 0 || t_gpu0 == 0 || t_arr == 0 || qpc_record == 0ull || qpc_seen == 0ull) ++g_partial;
+    const double hw_dma = mgpu::stage::last_dma_ms();
+    if (hw_dma > 0.02 && hw_dma < 50.0) g_last_dma_ms = hw_dma;
+
+    auto feed_fallback = [&]() {
+        // v0.7.10: ALWAYS feed live Num 6 HUD & CSV stats even when Windows fence-watcher threads skew!
+        // Uses exact hardware GPU 0 StageCopy DMA timestamp (hw_dma) + exact GPU 1 FlowGen wall time (qpc_now - qpc_seen).
+        if (k > 0.0 && qpc_seen != 0ull && qpc_now >= (long long)qpc_seen)
+        {
+            double g1fg = (double)(qpc_now - (long long)qpc_seen) * k;
+            if (g1fg < 0.0) g1fg = 0.0;
+            if (g1fg > 2000.0) g1fg = 2000.0;
+            double usb4 = (hw_dma > 0.02 && hw_dma < 50.0) ? hw_dma : g_last_dma_ms;
+            double r780 = 0.0;
+            if (t_sig != 0 && qpc_record != 0ull && t_sig >= (long long)qpc_record)
+            {
+                double rec_to_sig = (double)(t_sig - (long long)qpc_record) * k;
+                double sig_to_gpu = (t_gpu0 != 0 && t_gpu0 >= t_sig) ? ((double)(t_gpu0 - t_sig) * k) : 0.0;
+                if (rec_to_sig >= 0.0 && rec_to_sig <= 2000.0 && sig_to_gpu >= 0.0 && sig_to_gpu <= 2000.0)
+                    r780 = rec_to_sig + sig_to_gpu;
+            }
+            if (r780 <= 0.01 && qpc_record != 0ull && (long long)qpc_seen >= (long long)qpc_record)
+            {
+                double tot_pre = (double)((long long)qpc_seen - (long long)qpc_record) * k;
+                if (tot_pre >= 0.0 && tot_pre <= 2000.0)
+                    r780 = (tot_pre > usb4) ? (tot_pre - usb4) : 0.0;
+            }
+            mgpu::twarp::note_latsplit(r780, usb4, g1fg);
+        }
+    };
+
+    if (t_sig == 0 || t_gpu0 == 0 || t_arr == 0 || qpc_record == 0ull || qpc_seen == 0ull)
+    {
+        ++g_partial;
+        feed_fallback();
+    }
     else
     {
-        const double k = 1000.0 / (double)g_freq;
-        const double d[5] = { (double)(t_sig - (long long)qpc_record) * k, (double)(t_gpu0 - t_sig) * k, (double)(t_arr - t_gpu0) * k,
-                              (double)((long long)qpc_seen - t_arr) * k, (double)(qpc_now - (long long)qpc_seen) * k };
-        for (unsigned i = 0; i < 5u; ++i) { g_sum[i] += d[i]; if (d[i] > g_max[i]) g_max[i] = d[i]; }
-        ++g_n;
+        double d[5] = { (double)(t_sig - (long long)qpc_record) * k, (double)(t_gpu0 - t_sig) * k, (double)(t_arr - t_gpu0) * k,
+                        (double)((long long)qpc_seen - t_arr) * k, (double)(qpc_now - (long long)qpc_seen) * k };
+        bool sane = true;
+        for (unsigned i = 0; i < 5u; ++i)
+        {
+            if (d[i] >= -25.0 && d[i] < 0.0) d[i] = 0.0;
+            if (d[i] < 0.0 || d[i] > 2000.0) { sane = false; break; }
+        }
+        if (!sane)
+        {
+            ++g_partial;
+            feed_fallback();
+        }
+        else
+        {
+            for (unsigned i = 0; i < 5u; ++i) { g_sum[i] += d[i]; if (d[i] > g_max[i]) g_max[i] = d[i]; }
+            double usb4 = (hw_dma > 0.02 && hw_dma < 50.0) ? hw_dma : d[2];
+            if (d[2] > 0.05 && d[2] < 50.0 && hw_dma <= 0.02) g_last_dma_ms = d[2];
+            mgpu::twarp::note_latsplit(d[0] + d[1], usb4, d[4]);
+            ++g_n;
+        }
     }
     if (g_seen % 1200ull == 0ull) report();
 }

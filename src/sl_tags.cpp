@@ -495,7 +495,9 @@ void tick(unsigned long long frames, int mode)
     // file may exist inside that window. By 900 presented frames the title
     // has compiled, resized, settled and is tagging every frame, and an
     // instrument that arrives then cannot be part of a startup race.
-    if (frames < 900ull) return;
+    // Phase 1 (v0.9.0): 360 frames safely clears startup shader compilation/resizes while
+    // catching 3D scene MotionVectors right as the main menu loads!
+    if (frames < 360ull) return;
 
     {
         std::lock_guard<std::mutex> lk(g_cs);

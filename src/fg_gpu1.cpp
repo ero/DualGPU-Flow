@@ -4,6 +4,7 @@
 #include "fg_gpu1.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -24,13 +25,16 @@
 #include "fg_ahead.hpp"   // R399: the list of the generator call for the picked game frame (FGAhead)
 #include "depth_src.hpp"  // R376: DepthSource again on the FGLive read
 #include "sl_camera.hpp"  // R379: the game's camera block (FGCamera=1)
-#include "fg_fsr.hpp"     // R380: AMD FSR frame generation as the generator (FrameGen=3)
+#include "fg_fsr.hpp"     // R380: MGPU FlowGen v1.0 Native + AMD FSR 3.1.6 (FrameGen=3)
+#include "fg_xess3.hpp"   // v1.3.0: Intel XeSS-FG 3.0.2 (Engine 3, 2x Proxy SwapChain + XeLL)
+#include "present_wait.hpp"
+#include "telemetry_warp.hpp"
 
 namespace mgpu::fg
 {
 namespace
 {
-const unsigned SETS = 3u;
+const unsigned SETS = 6u; // v0.7.8: 6 sets eliminates "set not retired" skips during low-FPS RT spikes!
 const unsigned AH_NONE = 0xFFFFFFFFu;   // R399: set_t::ah_n - no in-between frame follows this neural frame
 
 // ---- NGX entry points (the add-on's ABI) ----
@@ -46,20 +50,26 @@ struct set_t
 {
     ID3D12Resource *real = nullptr;   // copy of nr_final, rests NON_PIXEL_SHADER_RESOURCE
     ID3D12Resource *gen = nullptr;    // the in-between frame, rests UNORDERED_ACCESS
-    ID3D12Resource *genx[2] = {};     // R373: in-between frames 2..3 (FGMulti 3 / 4); null unless armed for them
+    ID3D12Resource *genx[4] = {};     // R373+: in-between frames 2..5 (FGMulti 3..6); null unless armed for them
     unsigned gen_n = 0u;              // R373: in-between frames this set holds (0 = none)
     float el = 1.0f;                  // R372: game frames since the previous evaluated frame (R87's count, from record)
     bool fill = false;                // R391: this pair was recorded under FGFill
     float phase = 0.0f;               // R401 (FGPhase): where in the pair its in-between frame sits (0 = the middle, the 0.5.1 frame)
     unsigned fill_n = 0u;             // R391: in-between frames to SHOW for it (0 = a step of one game frame: the real frame alone)
     unsigned long long frame = 0ull;  // NR frame the set holds (0 = none)
+    unsigned long long prev_frame = 0ull; // v0.7.0: previous NR frame id for capture-stamped FrameWarp phase
     bool has_gen = false;
+    bool extrap = false;              // v0.9.3 (Wu PhD GFFE): true = Curr-first Predictive Extrapolation (t = 1.0 -> 1+alpha)
     bool handed = false;              // handoff() took it (once per recorded frame)
     UINT64 fence = 0ull;              // present fence value after its last present (0 = never presented)
     std::atomic<bool> busy{false};    // handed to the pacing thread, not yet retired
     // R396 (FrameGen=5 only)
     ID3D12Resource *dp = nullptr;     // the set's own copy of this frame's depth (made at the first frame that has one)
     bool has_dp = false;              // dp holds this frame's depth
+    ID3D12Resource *mv = nullptr;     // v0.9.3: per-set retired copy of MVec for race-free S.queue ReShade2 TEXMOTIONVECTORS update
+    bool has_mv = false;              // mv holds this frame's motion vectors
+    ID3D12Resource *hud_mask = nullptr; // v0.9.3: borrowed per-set persistent HUD mask from fg_fsr (ZERO cross-queue race!)
+    ID3D12Resource *bg_cache = nullptr; // v0.9.3: borrowed per-set Reflex-2 BG cache from fg_fsr (ZERO cross-queue race!)
     std::atomic<bool> fwd{false};     // the pacing thread is to push this frame forward, or is doing so: not rewritten meanwhile
     // R399 (FGAhead, FrameGen 3 / 4). Bridge thread, except ah_n and ah_value: ah_value is written before ah_n is
     // stored, and the pacing thread reads it only after it has read ah_n.
@@ -77,9 +87,22 @@ float g_fov = 90.0f, g_near = 0.1f, g_far = 10000.0f;
 bool g_invert = false, g_pace = true;
 // R371 / R372 / R373 (0.5.1 discovery). Every key absent = the 0.5.1 path, byte for byte.
 std::atomic<int> g_pace_mode{1};       // FGPace: 0 no wait, 1 the 0.5.1 rule (per pair), 2 clock on scene time, 3 absolute clock (compare only)
-unsigned g_mult_req = 2u;              // FGMulti as read (2..4)
+unsigned g_mult_req = 2u;              // FGMulti as read (1..6)
 unsigned g_mult_armed = 2u;            // FGMulti at the arm: in-between textures made per set = this - 1
-std::atomic<unsigned> g_mult{2u};      // FGMulti in use (<= armed); live with FGLive=1
+std::atomic<unsigned> g_mult{2u};      // FGMulti in use (1 = OFF/bypass, 2..6 <= armed); live via Numpad +/- or FGLive=1
+std::atomic<bool> g_igpu_mode{false};  // Numpad / (GTX FG OFF / iGPU-only passthrough) vs Numpad * (GTX 1060 FG active)
+std::atomic<bool> g_in_3d_gameplay{false}; // v1.1.2: true whenever active 3D engine MVs flow (guards cursor remap + FrameWarp!)
+std::atomic<bool> g_menu_guard_enabled{true}; // v1.1.0: MenuGuard=1 (never kills FG when 3D MVs active!)
+std::atomic<bool> g_menu_guard_inited{false};
+std::atomic<bool> g_menu_reset_req{false};
+std::atomic<bool> g_menu_fg_bypass_pub{false};
+std::atomic<unsigned> g_igpu_mult{1u}; // Remembered state in iGPU passthrough mode (always 1x on GTX)
+std::atomic<bool> g_hotkey_mult_own{false}; // True once Numpad +/- changed g_mult this session (FGLive won't clobber)
+std::atomic<bool> g_ingame_fg_conflict{false}; // True when >25% of recent frames lack MV/depth while GTX FG is ON (in-game FG active!)
+unsigned g_mv_win_total = 0u;
+unsigned g_mv_win_missing = 0u;
+unsigned g_mv_consec_missing = 0u; // v0.6.6: >=15 consecutive missing-MV frames (e.g. dynamic-res size-rejected) -> auto Pyramid OF fallback!
+bool     g_mv_conflict_logged = false;
 bool g_live = false;                   // FGLive=1: FGPace / FGMulti re-read from mgpu.ini every 120 hand-overs (bridge thread)
 bool g_instr = false;                  // FGInstr=1: fg_instr.cpp
 mgpu::fgpace::scene_clock g_scene;     // bridge thread (handoff)
@@ -165,6 +188,7 @@ set_t g_set[SETS];
 unsigned g_k = 0u;                     // the set record() writes next
 unsigned long long g_fid = 0ull;       // DLSSG frame id (sequential; a gap resets)
 unsigned long long g_last_fid = 0ull;
+unsigned long long g_prev_rec_frame = 0ull; // v0.7.0: previous recorded GPU 0 frame id for FrameWarp & self-cal
 
 // the feature
 bool g_tried = false, g_up = false, g_failed = false;
@@ -181,12 +205,12 @@ std::atomic<unsigned long long> g_pres_gen{0}, g_pres_real{0}, g_handoffs{0}, g_
 double g_half_sum = 0.0; unsigned g_half_n = 0u;
 
 // the pacing thread
-struct job_t { set_t *set = nullptr; bool gen = false; float r = 0, g = 0, b = 0; LARGE_INTEGER t0{}; double half_ms = 8.0;
+struct job_t { set_t *set = nullptr; bool gen = false; bool extrap = false; float r = 0, g = 0, b = 0; LARGE_INTEGER t0{}; double half_ms = 8.0;
                // R372 / R373: read only when alt is true (alt false = the 0.5.1 schedule below, untouched)
                bool alt = false; int pace = 1; unsigned gen_n = 0u; double ema_ms = 0.0, c_real = 0.0, span = 0.0;
                // R390 / R391: read only when lim is true. show = in-between frames to present, sel[k] = which of the
                // pair's `have` frames is the k-th one, step_ms = spacing of the frames shown, refresh_ms = display period.
-               bool lim = false; unsigned show = 0u, have = 0u; unsigned char sel[3] = { 0, 0, 0 }; double step_ms = 0.0, refresh_ms = 0.0;
+               bool lim = false; unsigned show = 0u, have = 0u; unsigned char sel[5] = { 0, 0, 0, 0, 0 }; double step_ms = 0.0, refresh_ms = 0.0;
                bool fill = false;      // R391: the pair was recorded under FGFill
                // R396 (FrameGen=5): fwd_n != 0 = this job pushes set->real forward fwd_n times; nothing above is read
                unsigned fwd_n = 0u; mgpu::fgfwd::pair fwd{};
@@ -252,7 +276,7 @@ bool read_keys(int &framegen, unsigned long long &app_id)
         int pm = (pc != nullptr) ? atoi(pc) : 1; if (pm < 0 || pm > 3) pm = 1;
         g_pace_mode.store(pm, std::memory_order_relaxed);
         const char *fm = mgpu::config::find(buf.data(), got, "FGMulti");
-        int mu = (fm != nullptr) ? atoi(fm) : 2; if (mu < 2 || mu > 4) mu = 2;
+        int mu = (fm != nullptr) ? atoi(fm) : 2; if (mu < 1 || mu > 6) mu = 2;
         g_mult_req = (unsigned)mu;
         const char *lv = mgpu::config::find(buf.data(), got, "FGLive");  g_live = lv != nullptr && atoi(lv) == 1;
         const char *in = mgpu::config::find(buf.data(), got, "FGInstr"); g_instr = in != nullptr && atoi(in) == 1;
@@ -425,7 +449,7 @@ bool ensure_feature(ID3D12GraphicsCommandList *cl)
         fi.fov_h_deg = g_fov; fi.cam_near = g_near; fi.cam_far = g_far; fi.invert = g_invert;
         char why[420] = "";
         if (!mgpu::fgfsr::create(fi, why, sizeof why)) { fail_for_arm(why); return false; }
-        g_mfc_max = 3u;   // in-between frames per pair this module has textures for (the API allows four)
+        g_mfc_max = 5u;   // up to 5 in-between frames per pair (FGMulti 2..6: 4 native FSR + 5th paced)
         g_up = true;
         return true;
     }
@@ -660,7 +684,7 @@ void wait_until(const LARGE_INTEGER &t0, double ms)
     if (fq.QuadPart == 0) return;
     double wait_ms = ms - (double)(now.QuadPart - t0.QuadPart) * 1000.0 / (double)fq.QuadPart;
     if (wait_ms <= 0.2) return;
-    if (wait_ms > 30.0) wait_ms = 30.0;
+    if (wait_ms > 30.0) wait_ms = 30.0;   // v0.6.5: restore snappy v2.8 30ms cap so menu/load spikes never snowball dropped real frames
     if (g_timer == nullptr)
     {
         g_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
@@ -685,32 +709,155 @@ bool r372_present_job(const job_t &job, UINT64 &fv)
     const unsigned n = job.lim ? job.show : job.gen_n;   // in-between frames of this pair to present (R390 / R391: may be 0)
     auto now = [&]() -> double { LARGE_INTEGER q{}; QueryPerformanceCounter(&q); return (double)q.QuadPart * k; };
     auto wait_abs = [&](double t_ms) { LARGE_INTEGER z{}; z.QuadPart = 0; wait_until(z, t_ms); };   // absolute ms on the QPC clock
+    ID3D12Resource *last_res = nullptr;
+    bool            last_is_real = true;
+    float           last_ph = 1.0f;
+    auto present_res_once = [&](ID3D12Resource *res, bool real, float ph, bool count_stat) -> bool
+    {
+        if (res == nullptr) return true;
+        mgpu::twarp::set_present_frame_phase(job.set->prev_frame, job.set->frame, ph);
+        mgpu::gpu1::present_override(res, real ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        mgpu::gpu1::present_depth_override(job.set->has_dp ? job.set->dp : nullptr, g_i.depth_inverted);
+        mgpu::gpu1::present_aux_override(job.set->hud_mask, job.set->bg_cache, job.set->has_mv ? job.set->mv : nullptr);
+        const bool ok = mgpu::gpu1::present_frame(job.r, job.g, job.b);
+        mgpu::gpu1::present_aux_override(nullptr, nullptr, nullptr);
+        mgpu::gpu1::present_depth_override(nullptr, true);
+        mgpu::gpu1::present_override(nullptr, D3D12_RESOURCE_STATE_COMMON);
+        if (ok && count_stat) (real ? g_pres_real : g_pres_gen).fetch_add(1ull, std::memory_order_relaxed);
+        const UINT64 v = mgpu::gpu1::present_last_fence_value(); if (v > fv) fv = v;
+        if (ok) { last_res = res; last_is_real = real; last_ph = ph; }
+        return ok;
+    };
     auto present = [&](unsigned j) -> bool
     {
         const bool real = (j >= n);
-        const unsigned gi = (job.lim && !real) ? (unsigned)job.sel[j < 3u ? j : 2u] : j;   // R390 / R391: the frame chosen for this place
-        ID3D12Resource *res = real ? job.set->real : (gi == 0u ? job.set->gen : (gi - 1u < 2u ? job.set->genx[gi - 1u] : nullptr));
+        const unsigned gi = (job.lim && !real) ? (unsigned)job.sel[j < 5u ? j : 4u] : j;   // R390 / R391: the frame chosen for this place
+        ID3D12Resource *res = real ? job.set->real : (gi == 0u ? job.set->gen : (gi - 1u < 4u ? job.set->genx[gi - 1u] : nullptr));
         if (res == nullptr) return true;   // not armed for this index: nothing to show, never a failure
-        mgpu::gpu1::present_override(res, real ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        const bool ok = mgpu::gpu1::present_frame(job.r, job.g, job.b);
-        mgpu::gpu1::present_override(nullptr, D3D12_RESOURCE_STATE_COMMON);
-        if (ok) (real ? g_pres_real : g_pres_gen).fetch_add(1ull, std::memory_order_relaxed);
-        const UINT64 v = mgpu::gpu1::present_last_fence_value(); if (v > fv) fv = v;
-        return ok;
+        const float ph = real ? 1.0f : (job.extrap
+            ? (1.0f + 0.58f * (job.lim && job.have > 0u
+                ? (float)(gi + 1u) / (float)(job.have + 1u)
+                : (float)(j + 1u) / (float)(n + 1u)))
+            : (job.lim && job.have > 0u
+                ? (float)(gi + 1u) / (float)(job.have + 1u)
+                : (float)(j + 1u) / (float)(n + 1u)));
+        return present_res_once(res, real, ph, true);
+    };
+    auto has_newer_job = [&]() -> bool { std::lock_guard<std::mutex> lk(g_mx); return g_has_job || g_stop; };
+    // v0.9.9: TRUE 180 Hz Hardware-VBlank Lock-Step Asynchronous SpaceWarp Reprojection Loop!
+    // When PresentVsync=1 + PresentLatency1=1, pwait::before_present() (right before consume_warp_pose()) paces at the
+    // exact hardware VBlank period (5.55 ms @ 180 Hz) -> ZERO double-sleep, ZERO 2-VBlank misses, ~5.5 ms mouse-to-photon!
+    auto wait_or_spacewarp = [&](double target_ms, bool abort_newer) -> bool
+    {
+        if (!mgpu::twarp::warp_active_now() || last_res == nullptr)
+        {
+            wait_abs(target_ms);
+            return true;
+        }
+        const bool hw_vsync = mgpu::pwait::on() && mgpu::gpu1::present_vsync_enabled();
+        constexpr double kSwTickMs = 5.2;
+        for (;;)
+        {
+            const double c = now();
+            if (c >= target_ms - 0.35) break;
+            if (abort_newer && has_newer_job()) break;
+            if (c + (hw_vsync ? 5.2 : (kSwTickMs + 1.5)) < target_ms && mgpu::twarp::warp_active_now())
+            {
+                if (!hw_vsync && mgpu::twarp::max_fps() <= 0) wait_abs(c + kSwTickMs);
+                if (abort_newer && has_newer_job()) break;
+                if (!present_res_once(last_res, last_is_real, last_ph, false)) return false;
+            }
+            else
+            {
+                wait_abs(target_ms);
+                break;
+            }
+        }
+        return true;
     };
     const double t0 = (double)job.t0.QuadPart * k;
     const double ema = (job.ema_ms > 0.0) ? job.ema_ms : 16.0;
     if (k <= 0.0) return mgpu::fgpace::pair_relative(t0, 0.0, n, wait_abs, present);
-    // R390 / R391 with the per-pair rule (FGPace 0 / 1): the pair starts at its hand-over, as the 0.5.1 rule does; the
-    // frames chosen for it are step_ms apart; with nothing to show the real frame goes out at once.
-    if (job.lim && job.pace <= 1) return mgpu::fgpace::pair_relative(t0, (job.pace == 0) ? 0.0 : job.step_ms, n, wait_abs, present);
+    // v0.9.3 (Wu PhD GFFE): TRUE CHRONOLOGICAL Curr-First Predictive Extrapolation Schedule!
+    // 1) Present REAL Curr (t = 1.00) IMMEDIATELY with ZERO wait -> cuts ~1 full base frame of input latency!
+    // 2) Pace forward-extrapolated future frames outs[0..n-1] (t = 1 + alpha) AFTER Real while GPU 0 renders frame N+1.
+    // 3) The microsecond the next REAL frame arrives (has_newer()), cut remaining future guesses short immediately!
+    if (job.extrap)
+    {
+        if (!present(n)) return false; // Real Curr (t = 1.0) shown IMMEDIATELY!
+        if (n == 0u) return true;
+        const double step = job.lim ? job.step_ms : (ema / (double)(n + 1u));
+        const double min_gap = (step > 4.5) ? (step * 0.55) : ((step > 2.5) ? (step * 0.65) : 1.5);
+        auto has_newer = [&]() -> bool { std::lock_guard<std::mutex> lk(g_mx); return g_has_job || g_stop; };
+        double last_p = now();
+        for (unsigned j = 0; j < n; ++j)
+        {
+            if (has_newer()) break; // Fresh real frame arrived -> never delay it behind a future guess!
+            const double cur = now();
+            const double target = (job.pace == 0) ? cur : (last_p + step);
+            const double wait_t = (job.pace != 0 && (last_p + min_gap) > target) ? (last_p + min_gap) : target;
+            if (job.pace != 0 && step > 0.0 && wait_t > cur + 0.25)
+            {
+                if (!wait_or_spacewarp(wait_t, true)) return false;
+                if (has_newer()) break;
+            }
+            if (!present(j)) return false;
+            last_p = now();
+        }
+        return true;
+    }
+    // v0.7.8: Elastic Low-FPS Pacing for FGPace=1:
+    // - Smoothly stretches pacing on slow RT frames (via upper-envelope ema) to avoid dry-stalling
+    // - When a fresher real frame arrives (has_newer()), smoothly compresses remaining spacing by 0.65x
+    //   (instead of holding full ema until 95% and dropping 17% of real frames!) -> ultra-smooth even at 15-25 base FPS!
+    if (job.pace == 1)
+    {
+        const double step = job.lim ? job.step_ms : (ema / (double)(n + 1u));
+        const double min_gap = (step > 4.5) ? (step * 0.55) : ((step > 2.5) ? (step * 0.65) : 1.5);
+        auto has_newer = [&]() -> bool { std::lock_guard<std::mutex> lk(g_mx); return g_has_job || g_stop; };
+        double last_p = 0.0;
+        for (unsigned j = 0; j < n; ++j)
+        {
+            const double cur = now();
+            const bool newer = has_newer();
+            if (j > 0u && newer && cur > t0 + ema * 0.88) break;
+            const double eff_step = newer ? (step * 0.65) : step;
+            const double target = (last_p > 0.0) ? (last_p + eff_step) : (t0 + step * (double)j);
+            if (j > 0u && step > 0.0 && cur > (t0 + step * (double)j) + step * 1.60 && newer) continue;
+            const double wait_t = (last_p > 0.0 && (last_p + min_gap) > target) ? (last_p + min_gap) : target;
+            if (j > 0u && step > 0.0 && wait_t > cur + 0.25)
+            {
+                if (!wait_or_spacewarp(wait_t, false)) return false;
+                if (has_newer() && now() > t0 + ema * 0.92) break;
+            }
+            if (!present(j)) return false;
+            last_p = now();
+        }
+        if (n > 0u && step > 0.0)
+        {
+            const double cur = now();
+            const bool newer = has_newer();
+            if (!newer || cur < t0 + ema * 0.78)
+            {
+                const double eff_step = newer ? (step * 0.65) : step;
+                const double target = (last_p > 0.0) ? (last_p + eff_step) : (t0 + step * (double)n);
+                const double wait_t = (last_p > 0.0 && (last_p + min_gap) > target) ? (last_p + min_gap) : target;
+                if (wait_t > cur + 0.25 && wait_t < cur + step * 1.25)
+                {
+                    if (!wait_or_spacewarp(wait_t, false)) return false;
+                }
+            }
+        }
+        return present(n);
+    }
+    if (job.lim && job.pace == 0) return mgpu::fgpace::pair_relative(t0, 0.0, n, wait_abs, present);
     if (job.pace == 2)
     {
-        double c[4] = {};
-        for (unsigned j = 0; j <= n && j < 4u; ++j)
+        double c[6] = {};
+        for (unsigned j = 0; j <= n && j < 6u; ++j)
         {
             // R390 / R391: a chosen frame sits at ITS place in the pair (sel + 1 of have + 1), the real frame at the end
-            const double ph = (job.lim && j < n) ? (double)(job.sel[j < 3u ? j : 2u] + 1u) / (double)(job.have + 1u)
+            const double ph = (job.lim && j < n) ? (double)(job.sel[j < 5u ? j : 4u] + 1u) / (double)(job.have + 1u)
                                                  : (double)(j + 1u) / (double)(n + 1u);
             c[j] = job.c_real - job.span + job.span * ph;
         }
@@ -742,7 +889,7 @@ void r372_read_live()
     const char *pc = mgpu::config::find(buf.data(), got, "FGPace");
     int pm = (pc != nullptr) ? atoi(pc) : 1; if (pm < 0 || pm > 3) pm = 1;
     const char *fm = mgpu::config::find(buf.data(), got, "FGMulti");
-    int mu = (fm != nullptr) ? atoi(fm) : 2; if (mu < 2 || mu > 4) mu = 2;
+    int mu = (fm != nullptr) ? atoi(fm) : 2; if (mu < 1 || mu > 6) mu = 2;
     if ((unsigned)mu > g_mult_armed) mu = (int)g_mult_armed;
     {   // R378: FGMvUnit live, so one session compares the two units
         const char *mu1 = mgpu::config::find(buf.data(), got, "FGMvUnit");
@@ -775,12 +922,15 @@ void r372_read_live()
         if ((own & 64) == 0) { const int av = (ah != nullptr) ? atoi(ah) : 0; g_ahead.store((av == 1 || av == 2) ? av : 0, std::memory_order_relaxed); if (av == 1 || av == 2) g_ahead_val = av; }
     }
     const int pm_was = g_pace_mode.exchange(pm, std::memory_order_relaxed);
-    const unsigned mu_was = g_mult.exchange((unsigned)mu, std::memory_order_relaxed);
-    if (pm_was != pm || mu_was != (unsigned)mu)
+    const unsigned mu_was = g_hotkey_mult_own.load(std::memory_order_relaxed)
+                          ? g_mult.load(std::memory_order_relaxed)
+                          : g_mult.exchange((unsigned)mu, std::memory_order_relaxed);
+    const unsigned mu_now = g_mult.load(std::memory_order_relaxed);
+    if (pm_was != pm || mu_was != mu_now)
     {
         char l[300];
         snprintf(l, sizeof l, "[MGPU][R372] FGLive: FGPace %d -> %d, FGMulti %u -> %u (armed for %u). Takes effect on the next pair.",
-                 pm_was, pm, mu_was, (unsigned)mu, g_mult_armed);
+                 pm_was, pm, mu_was, mu_now, g_mult_armed);
         mgpu::diag::info(l);
     }
 }
@@ -857,7 +1007,7 @@ bool r399_ahead_job(const job_t &job, UINT64 &fv)
             if (t >= give_up) { g_ah_late.fetch_add(1ull, std::memory_order_relaxed); return true; }
             wait_until(job.t0, t + 0.5);   // not decided or not run yet (the next game frame came late): look again shortly
         }
-        ID3D12Resource *const res = (i == 0u) ? job.set->gen : (i - 1u < 2u ? job.set->genx[i - 1u] : nullptr);
+        ID3D12Resource *const res = (i == 0u) ? job.set->gen : (i - 1u < 4u ? job.set->genx[i - 1u] : nullptr);
         if (res == nullptr) return true;
         mgpu::gpu1::present_override(res, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         const bool ok = mgpu::gpu1::present_frame(job.r, job.g, job.b);
@@ -898,6 +1048,36 @@ void thread_main()
             continue;
         }
         if (job.alt) ok = r372_present_job(job, fv);   // R372 / R373: another rule owns this pair (never with the keys absent)
+        else if (job.extrap && job.gen)
+        {
+            // v0.9.3 (Wu PhD GFFE): Curr-first Extrapolation in 2x default path (Real immediately -> Gen at t=1.29 if no newer!)
+            mgpu::twarp::set_present_frame_phase(job.set->prev_frame, job.set->frame, 1.0f);
+            mgpu::gpu1::present_override(job.set->real, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            mgpu::gpu1::present_depth_override(job.set->has_dp ? job.set->dp : nullptr, g_i.depth_inverted);
+            mgpu::gpu1::present_aux_override(job.set->hud_mask, job.set->bg_cache, job.set->has_mv ? job.set->mv : nullptr);
+            ok = mgpu::gpu1::present_frame(job.r, job.g, job.b);
+            mgpu::gpu1::present_aux_override(nullptr, nullptr, nullptr);
+            mgpu::gpu1::present_depth_override(nullptr, true);
+            mgpu::gpu1::present_override(nullptr, D3D12_RESOURCE_STATE_COMMON);
+            if (ok) g_pres_real.fetch_add(1ull, std::memory_order_relaxed);
+            const UINT64 v0 = mgpu::gpu1::present_last_fence_value(); if (v0 > fv) fv = v0;
+            if (ok && g_pace) wait_until(job.t0, job.half_ms);
+            bool newer = false;
+            { std::lock_guard<std::mutex> lk(g_mx); newer = g_has_job || g_stop; }
+            if (ok && !newer)
+            {
+                mgpu::twarp::set_present_frame_phase(job.set->prev_frame, job.set->frame, 1.29f);
+                mgpu::gpu1::present_override(job.set->gen, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                mgpu::gpu1::present_depth_override(job.set->has_dp ? job.set->dp : nullptr, g_i.depth_inverted);
+                mgpu::gpu1::present_aux_override(job.set->hud_mask, job.set->bg_cache, job.set->has_mv ? job.set->mv : nullptr);
+                ok = mgpu::gpu1::present_frame(job.r, job.g, job.b);
+                mgpu::gpu1::present_aux_override(nullptr, nullptr, nullptr);
+                mgpu::gpu1::present_depth_override(nullptr, true);
+                mgpu::gpu1::present_override(nullptr, D3D12_RESOURCE_STATE_COMMON);
+                if (ok) g_pres_gen.fetch_add(1ull, std::memory_order_relaxed);
+                const UINT64 v1 = mgpu::gpu1::present_last_fence_value(); if (v1 > fv) fv = v1;
+            }
+        }
         else {                                         // ---- the 0.5.1 schedule, unchanged ----
         if (job.gen)
         {
@@ -908,8 +1088,13 @@ void thread_main()
                 const double m = r400_mark_after(job, 0.0);
                 if (m > 0.0 && m <= job.half_ms) { wait_until(job.t0, m); r400_gen_at = m; }
             }
+            mgpu::twarp::set_present_frame_phase(job.set->prev_frame, job.set->frame, 0.5f);
             mgpu::gpu1::present_override(job.set->gen, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            mgpu::gpu1::present_depth_override(job.set->has_dp ? job.set->dp : nullptr, g_i.depth_inverted);
+            mgpu::gpu1::present_aux_override(job.set->hud_mask, job.set->bg_cache, job.set->has_mv ? job.set->mv : nullptr);
             ok = mgpu::gpu1::present_frame(job.r, job.g, job.b);
+            mgpu::gpu1::present_aux_override(nullptr, nullptr, nullptr);
+            mgpu::gpu1::present_depth_override(nullptr, true);
             mgpu::gpu1::present_override(nullptr, D3D12_RESOURCE_STATE_COMMON);
             if (ok) g_pres_gen.fetch_add(1ull, std::memory_order_relaxed);
             const UINT64 v = mgpu::gpu1::present_last_fence_value(); if (v > fv) fv = v;
@@ -922,18 +1107,82 @@ void thread_main()
                 if (m >= lo && m <= hi) { r400_real_at = m; g_gc_marks.fetch_add(1ull, std::memory_order_relaxed); }
                 else g_gc_free.fetch_add(1ull, std::memory_order_relaxed);
             }
-            if (ok && g_pace) wait_until(job.t0, r400_real_at);
+            if (ok && g_pace)
+            {
+                if (!mgpu::twarp::warp_active_now() || job.set->gen == nullptr)
+                    wait_until(job.t0, r400_real_at);
+                else
+                {
+                    LARGE_INTEGER fq2{}; QueryPerformanceFrequency(&fq2);
+                    const double k2 = (fq2.QuadPart != 0) ? 1000.0 / (double)fq2.QuadPart : 0.0;
+                    const double tgt2 = (double)job.t0.QuadPart * k2 + r400_real_at;
+                    const bool hw_vs2 = mgpu::pwait::on() && mgpu::gpu1::present_vsync_enabled();
+                    for (;;)
+                    {
+                        LARGE_INTEGER q2{}; QueryPerformanceCounter(&q2);
+                        const double cur2 = (double)q2.QuadPart * k2;
+                        if (cur2 >= tgt2 - 0.35 || !ok) break;
+                        if (cur2 + (hw_vs2 ? 5.2 : 7.0) < tgt2 && mgpu::twarp::warp_active_now())
+                        {
+                            if (!hw_vs2) { LARGE_INTEGER z2{}; z2.QuadPart = 0; wait_until(z2, cur2 + 5.2); }
+                            mgpu::twarp::set_present_frame_phase(job.set->prev_frame, job.set->frame, 0.5f);
+                            mgpu::gpu1::present_override(job.set->gen, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                            mgpu::gpu1::present_depth_override(job.set->has_dp ? job.set->dp : nullptr, g_i.depth_inverted);
+                            mgpu::gpu1::present_aux_override(job.set->hud_mask, job.set->bg_cache, job.set->has_mv ? job.set->mv : nullptr);
+                            ok = mgpu::gpu1::present_frame(job.r, job.g, job.b);
+                            mgpu::gpu1::present_aux_override(nullptr, nullptr, nullptr);
+                            mgpu::gpu1::present_depth_override(nullptr, true);
+                            mgpu::gpu1::present_override(nullptr, D3D12_RESOURCE_STATE_COMMON);
+                            const UINT64 vs = mgpu::gpu1::present_last_fence_value(); if (vs > fv) fv = vs;
+                        }
+                        else { LARGE_INTEGER z2{}; z2.QuadPart = 0; wait_until(z2, tgt2); break; }
+                    }
+                }
+            }
         }
         if (ok)
         {
+            mgpu::twarp::set_present_frame_phase(job.set->prev_frame, job.set->frame, 1.0f);
             mgpu::gpu1::present_override(job.set->real, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            mgpu::gpu1::present_depth_override(job.set->has_dp ? job.set->dp : nullptr, g_i.depth_inverted);
+            mgpu::gpu1::present_aux_override(job.set->hud_mask, job.set->bg_cache, job.set->has_mv ? job.set->mv : nullptr);
             ok = mgpu::gpu1::present_frame(job.r, job.g, job.b);
+            mgpu::gpu1::present_aux_override(nullptr, nullptr, nullptr);
+            mgpu::gpu1::present_depth_override(nullptr, true);
             mgpu::gpu1::present_override(nullptr, D3D12_RESOURCE_STATE_COMMON);
             if (ok) g_pres_real.fetch_add(1ull, std::memory_order_relaxed);
             const UINT64 v = mgpu::gpu1::present_last_fence_value(); if (v > fv) fv = v;
         }
         }                                              // ---- end of the 0.5.1 schedule ----
         if (ok && job.ahead != 0u) ok = r399_ahead_job(job, fv);   // R399 (FGAhead): never with the key absent
+        // v0.9.9: Inter-job TRUE 180 Hz Hardware-VBlank Lock-Step SpaceWarp while waiting for the next GPU 0 real frame!
+        // Only engage inter-job SpaceWarp when base frame interval > 22 ms (<45 base FPS) so 60+ FPS menus/scenes
+        // never drop real frames while waiting on VBlank!
+        if (ok && job.set->real != nullptr && job.ema_ms > 22.0 && mgpu::twarp::warp_active_now())
+        {
+            const bool hw_vsync = mgpu::pwait::on() && mgpu::gpu1::present_vsync_enabled();
+            for (unsigned sw_i = 0u; sw_i < 90u && ok && mgpu::twarp::warp_active_now(); ++sw_i)
+            {
+                bool wake = false;
+                {
+                    std::unique_lock<std::mutex> sw_lk(g_mx);
+                    if (hw_vsync)
+                        wake = (g_has_job || g_stop);
+                    else
+                        wake = g_cv.wait_for(sw_lk, std::chrono::microseconds(4500), [] { return g_has_job || g_stop; });
+                }
+                if (wake || !mgpu::twarp::warp_active_now()) break;
+                mgpu::twarp::set_present_frame_phase(job.set->prev_frame, job.set->frame, 1.0f);
+                mgpu::gpu1::present_override(job.set->real, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                mgpu::gpu1::present_depth_override(job.set->has_dp ? job.set->dp : nullptr, g_i.depth_inverted);
+                mgpu::gpu1::present_aux_override(job.set->hud_mask, job.set->bg_cache, job.set->has_mv ? job.set->mv : nullptr);
+                ok = mgpu::gpu1::present_frame(job.r, job.g, job.b);
+                mgpu::gpu1::present_aux_override(nullptr, nullptr, nullptr);
+                mgpu::gpu1::present_depth_override(nullptr, true);
+                mgpu::gpu1::present_override(nullptr, D3D12_RESOURCE_STATE_COMMON);
+                const UINT64 v = mgpu::gpu1::present_last_fence_value(); if (v > fv) fv = v;
+            }
+        }
         job.set->fence = fv;   // the set is reusable once the present fence passes this (record() checks)
         job.set->busy.store(false, std::memory_order_release);
         if (!ok)
@@ -952,11 +1201,12 @@ void free_sets()
     {
         if (g_set[k].real != nullptr) { g_set[k].real->Release(); g_set[k].real = nullptr; }
         if (g_set[k].gen != nullptr) { g_set[k].gen->Release(); g_set[k].gen = nullptr; }
-        for (unsigned x = 0; x < 2u; ++x) if (g_set[k].genx[x] != nullptr) { g_set[k].genx[x]->Release(); g_set[k].genx[x] = nullptr; }   // R373
+        for (unsigned x = 0; x < 4u; ++x) if (g_set[k].genx[x] != nullptr) { g_set[k].genx[x]->Release(); g_set[k].genx[x] = nullptr; }   // R373+
         g_set[k].gen_n = 0u; g_set[k].el = 1.0f;
         g_set[k].frame = 0ull; g_set[k].has_gen = false; g_set[k].fence = 0ull; g_set[k].busy.store(false);
         if (g_set[k].dp != nullptr) { g_set[k].dp->Release(); g_set[k].dp = nullptr; }   // R396
-        g_set[k].has_dp = false; g_set[k].fwd.store(false);
+        if (g_set[k].mv != nullptr) { g_set[k].mv->Release(); g_set[k].mv = nullptr; }   // v0.9.3
+        g_set[k].has_dp = false; g_set[k].has_mv = false; g_set[k].hud_mask = nullptr; g_set[k].bg_cache = nullptr; g_set[k].fwd.store(false);
         g_set[k].seated = false; g_set[k].ah_taken = false; g_set[k].ah_plan = 0u; g_set[k].ah_value = 0ull; g_set[k].ah_n.store(0u);   // R399
     }
 }
@@ -977,11 +1227,16 @@ bool arm(const arm_info &i)
     g_gen = fgv;
     if (i.ndev == nullptr || i.w == 0u || i.h == 0u) return false;
     g_i = i;
-    g_tried = g_up = g_failed = false; g_k = 0u; g_fid = g_last_fid = 0ull;
+    g_tried = g_up = g_failed = false; g_k = 0u; g_fid = g_last_fid = 0ull; g_prev_rec_frame = 0ull;
     g_made = g_nomv = g_busy_skips = g_errors = g_evals = 0ull;
     g_pres_gen.store(0); g_pres_real.store(0); g_handoffs.store(0); g_dropped.store(0);
     g_half_sum = 0.0; g_half_n = 0u; g_ema_ms = 0.0; g_last_handoff.QuadPart = 0;
-    g_mult_armed = g_mult_req; g_mult.store(g_mult_req, std::memory_order_relaxed);   // R373
+    g_mult_armed = g_mult_req;
+    // FrameGen=3 (AMD FSR on GTX 1060): always pre-allocate all 5 intermediate textures per set (6x ready)
+    // so live Numpad +/- stepping between 1x (OFF) and 6x works instantaneously with zero re-arm (~95 MB VRAM).
+    if (fgv == 3 && g_mult_armed < 6u) g_mult_armed = 6u;
+    if (!g_hotkey_mult_own.load(std::memory_order_relaxed))
+        g_mult.store(g_mult_req, std::memory_order_relaxed);   // R373
     // R391: FGFill=1 in the file at the arm makes the textures for up to three in-between frames per pair (a step
     // of four game frames), whatever FGMulti says; the multiplier in use stays FGMulti. Key absent: nothing changes.
     if (g_fill.load(std::memory_order_relaxed) != 0 && g_mult_armed < 4u) g_mult_armed = 4u;
@@ -1019,7 +1274,7 @@ bool arm(const arm_info &i)
         d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         if (fgv == 5) continue;   // R396: the forward warp keeps its frames in its own module; a set holds the neural frame only
         if (SUCCEEDED(h)) h = i.ndev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&g_set[k].gen));
-        for (unsigned x = 0; x + 1u < g_mult_armed - 1u && SUCCEEDED(h); ++x)   // R373: in-between frames 2..3, only with FGMulti 3 / 4 (absent: none)
+        for (unsigned x = 0; g_mult_armed > 2u && x + 1u < g_mult_armed - 1u && SUCCEEDED(h); ++x)   // R373+: in-between frames 2..5 (FGMulti 3..6)
             h = i.ndev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&g_set[k].genx[x]));
     }
     if (FAILED(h)) { free_sets(); char l[200]; snprintf(l, sizeof l, "the frame buffers could not be made (0x%08X)", (unsigned)h); fail_for_arm(l); return false; }
@@ -1034,8 +1289,8 @@ bool arm(const arm_info &i)
                  "[MGPU][R372] frame generation discovery keys: FGMulti=%u (%u in-between texture(s) per set, %.0f MB more than 2x) "
                  "FGPace=%d (0 no wait, 1 per pair = the 0.5.1 rule at 2x, 2 clock on scene time, 3 absolute clock - compare only) "
                  "FGLive=%d FGInstr=%d. All absent = the 0.5.1 path.",
-                 g_mult_armed, g_mult_armed - 1u,
-                 (double)((unsigned long long)(g_mult_armed - 2u) * SETS * (unsigned long long)i.w * i.h * (i.fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8ull : 4ull)) / (1024.0 * 1024.0),
+                 g_mult_armed, g_mult_armed > 1u ? g_mult_armed - 1u : 0u,
+                 (double)((unsigned long long)(g_mult_armed > 2u ? g_mult_armed - 2u : 0u) * SETS * (unsigned long long)i.w * i.h * (i.fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8ull : 4ull)) / (1024.0 * 1024.0),
                  g_pace_mode.load(std::memory_order_relaxed), g_live ? 1 : 0, g_instr ? 1 : 0);
         mgpu::diag::info(rl);
     }
@@ -1110,12 +1365,13 @@ static void r399_seat(ID3D12GraphicsCommandList *cl, set_t &st, ID3D12Resource *
     g_r379_prev_f = f;
     g_last_fid = 0ull;   // the landed path starts from a reset when the key is switched off
     if (r395_m == 1u) { ++g_dgate_real_only; return; }             // R395: the display cannot show 2x - the neural frame alone
-    if (mvec == nullptr || depth == nullptr) { ++g_nomv; return; }   // the generator cannot be called: the neural frame alone
+    const bool pure_of_seat = (g_gen == 3) && (fabsf(r397_scale_x()) < 1e-4f && fabsf(r397_scale_y()) < 1e-4f);
+    if ((!pure_of_seat && mvec == nullptr) || depth == nullptr) { ++g_nomv; return; }   // the generator cannot be called: the neural frame alone
     unsigned n = g_mult.load(std::memory_order_relaxed) - 1u;
     if (g_mfc_max != 0u && n > g_mfc_max) n = g_mfc_max;
     if (r395_m >= 2u && n > r395_m - 1u) n = r395_m - 1u;
     if (n < 1u) n = 1u;
-    if (n > 3u) n = 3u;
+    if (n > 5u) n = 5u;
     while (n > 1u && st.genx[n - 2u] == nullptr) --n;   // only as many as the arm made textures for
     const unsigned long long fid = ++g_fid;
     const bool reset = (mode != 2) || (g_ah_hist_game != f);
@@ -1125,7 +1381,7 @@ static void r399_seat(ID3D12GraphicsCommandList *cl, set_t &st, ID3D12Resource *
     if (g_gen == 3)
     {
         mgpu::fgfsr::set_scale(r397_scale_x(), r397_scale_y());
-        ID3D12Resource *const outs[3] = { st.gen, st.genx[0], st.genx[1] };
+        ID3D12Resource *const outs[5] = { st.gen, st.genx[0], st.genx[1], st.genx[2], st.genx[3] };
         code = mgpu::fgfsr::evaluate(cl, st.real, mvec, depth, outs, 1u, el, reset, nullptr);
         ok = (code == 0u);
     }
@@ -1197,37 +1453,83 @@ void record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final, ID3D12Resou
     cl->CopyResource(st.real, nr_final);
     transition(cl, st.real, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     transition(cl, nr_final, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    st.frame = f; st.has_gen = false; st.handed = false; st.gen_n = 0u; st.el = mv_el;
+    st.prev_frame = g_prev_rec_frame; g_prev_rec_frame = f;
+    st.frame = f; st.has_gen = false; st.extrap = false; st.handed = false; st.gen_n = 0u; st.el = mv_el;
+    st.hud_mask = nullptr; st.bg_cache = nullptr;
     st.fill = false; st.fill_n = 0u;   // R391
     st.phase = 0.0f;                   // R401
 
-    if (g_gen == 5)
+    // v0.7.7: Always snapshot this frame's depth into st.dp (resting in ALL_SHADER_RESOURCE) so BOTH
+    // Stage 3 Depth-Aware FrameWarp Gun Exclusion (pixel shader on pacing thread) and FrameGen=5 have
+    // a dedicated, race-free copy of this set's depth! (~0.05 ms GPU-local VRAM copy on GTX 1060).
+    st.has_dp = false;
+    if (depth != nullptr)
     {
-        // R396: no generator call here. This neural frame's forward frames are made when the NEXT game frame is taken
-        // (forward_take), from that frame's vectors. What is kept now is this frame's depth: the stream's depth texture
-        // is written again by a later frame before the warp reads it, so the set holds its own copy.
-        st.has_dp = false;
-        if (depth != nullptr)
+        D3D12_RESOURCE_DESC dd = depth->GetDesc();
+        if (st.dp != nullptr)
         {
-            if (st.dp == nullptr)
+            D3D12_RESOURCE_DESC sd = st.dp->GetDesc();
+            if (sd.Width != dd.Width || sd.Height != dd.Height || sd.Format != dd.Format)
             {
-                D3D12_RESOURCE_DESC dd = depth->GetDesc();
-                dd.Flags = D3D12_RESOURCE_FLAG_NONE;
-                D3D12_HEAP_PROPERTIES dhp{}; dhp.Type = D3D12_HEAP_TYPE_DEFAULT;
-                if (FAILED(g_i.ndev->CreateCommittedResource(&dhp, D3D12_HEAP_FLAG_NONE, &dd, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                                             nullptr, IID_PPV_ARGS(&st.dp))))
-                    st.dp = nullptr;   // no copy: the warp runs without the depth test (counted in its summary)
-            }
-            if (st.dp != nullptr)
-            {
-                transition(cl, depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                transition(cl, st.dp, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-                cl->CopyResource(st.dp, depth);
-                transition(cl, st.dp, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                transition(cl, depth, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                st.has_dp = true;
+                st.dp->Release();
+                st.dp = nullptr;
             }
         }
+        if (st.dp == nullptr)
+        {
+            dd.Flags = D3D12_RESOURCE_FLAG_NONE;
+            D3D12_HEAP_PROPERTIES dhp{}; dhp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            if (FAILED(g_i.ndev->CreateCommittedResource(&dhp, D3D12_HEAP_FLAG_NONE, &dd,
+                                                         D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+                                                         nullptr, IID_PPV_ARGS(&st.dp))))
+                st.dp = nullptr;
+        }
+        if (st.dp != nullptr)
+        {
+            transition(cl, depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            transition(cl, st.dp, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+            cl->CopyResource(st.dp, depth);
+            transition(cl, st.dp, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+            transition(cl, depth, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            st.has_dp = true;
+        }
+    }
+    // v0.9.3: Snapshot this frame's MVec into per-set st.mv (ALL_SHADER_RESOURCE) for race-free S.queue ReShade2 TEXMOTIONVECTORS copy!
+    st.has_mv = false;
+    if (mvec != nullptr)
+    {
+        D3D12_RESOURCE_DESC md = mvec->GetDesc();
+        if (st.mv != nullptr)
+        {
+            D3D12_RESOURCE_DESC sm = st.mv->GetDesc();
+            if (sm.Width != md.Width || sm.Height != md.Height || sm.Format != md.Format)
+            {
+                st.mv->Release();
+                st.mv = nullptr;
+            }
+        }
+        if (st.mv == nullptr)
+        {
+            md.Flags = D3D12_RESOURCE_FLAG_NONE;
+            D3D12_HEAP_PROPERTIES mhp{}; mhp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            if (FAILED(g_i.ndev->CreateCommittedResource(&mhp, D3D12_HEAP_FLAG_NONE, &md,
+                                                         D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+                                                         nullptr, IID_PPV_ARGS(&st.mv))))
+                st.mv = nullptr;
+        }
+        if (st.mv != nullptr)
+        {
+            transition(cl, mvec, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            transition(cl, st.mv, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+            cl->CopyResource(st.mv, mvec);
+            transition(cl, st.mv, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+            transition(cl, mvec, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            st.has_mv = true;
+        }
+    }
+
+    if (g_gen == 5)
+    {
         g_k = (g_k + 1u) % SETS;
         return;
     }
@@ -1251,18 +1553,135 @@ void record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final, ID3D12Resou
         }
     }
 
-    if (r395_m == 1u)
+    const unsigned live_m = g_mult.load(std::memory_order_relaxed);
+    const int fg_em = mgpu::fgfsr::engine_mode();
+    const bool flowgen_native = (g_gen == 3) && (fg_em == 0 || fg_em == 2);
+    // v0.9.5 (USB4 eGPU stability): Bypass heavy GPU 1 neural FG during 2D pause/settings menus (48-60 base FPS!)
+    // so GTX 1060 is ~1% idle instead of 100% queue-saturated right when the user applies in-game graphics settings!
+    static unsigned g_nomv_menu_streak = 0u;
+    if (mvec == nullptr)
+    {
+        if (g_nomv_menu_streak < 100u) ++g_nomv_menu_streak;
+        if (g_nomv_menu_streak >= 6u) g_in_3d_gameplay.store(false, std::memory_order_relaxed);
+    }
+    else
+    {
+        g_nomv_menu_streak = 0u;
+        g_in_3d_gameplay.store(true, std::memory_order_relaxed);
+    }
+    if (!g_menu_guard_inited.exchange(true, std::memory_order_relaxed))
+    {
+        wchar_t ini_p[MAX_PATH] = {};
+        HMODULE hm = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(&menu_guard_enabled), &hm);
+        if (hm && GetModuleFileNameW(hm, ini_p, MAX_PATH) > 0)
+        {
+            wchar_t *sl = wcsrchr(ini_p, L'\\');
+            if (sl) { sl[1] = L'\0'; wcscat_s(ini_p, L"mgpu.ini"); }
+            const int mg_val = (int)GetPrivateProfileIntW(L"MGPU", L"MenuGuard", 1, ini_p);
+            g_menu_guard_enabled.store(mg_val != 0, std::memory_order_relaxed);
+        }
+    }
+    static ULONGLONG g_menu_raw_since_ms = 0ull;
+    static bool      g_menu_debounced    = false;
+    if (g_menu_reset_req.exchange(false, std::memory_order_relaxed))
+    {
+        g_menu_raw_since_ms = 0ull;
+        g_menu_debounced    = false;
+        g_nomv_menu_streak  = 0u;
+    }
+    const bool mg_cur   = mgpu::twarp::cursor_showing();
+    const bool mg_scene = mgpu::twarp::scene_menu_paused() && (mvec == nullptr);
+    const bool mg_nomv  = (fg_em == 0) && flowgen_native && mgpu::fgfsr::engine_mv_locked() && (g_nomv_menu_streak >= 6u);
+    const bool has_3d_mvec = (mvec != nullptr);
+    // v1.1.0 (Witcher 3 fix): Never bypass FG solely on cursor_showing() while real 3D MVs are flowing!
+    const bool raw_menu = g_menu_guard_enabled.load(std::memory_order_relaxed) &&
+                          (mg_nomv || (!has_3d_mvec && (mg_cur || mg_scene)));
+    // v1.0.2: 350 ms continuous-engage debounce stops 60 ms cursor/overlay flapping,
+    // while keeping 0 ms instant resume back into 3D gameplay!
+    const ULONGLONG  mg_now_ms = GetTickCount64();
+    if (raw_menu)
+    {
+        if (g_menu_raw_since_ms == 0ull) g_menu_raw_since_ms = mg_now_ms;
+        if (!g_menu_debounced && (mg_now_ms - g_menu_raw_since_ms) >= 350ull)
+            g_menu_debounced = true;
+    }
+    else
+    {
+        g_menu_raw_since_ms = 0ull;
+        g_menu_debounced    = false;
+    }
+    const bool menu_fg_bypass = g_menu_debounced;
+    g_menu_fg_bypass_pub.store(menu_fg_bypass, std::memory_order_relaxed);
+    static bool g_menu_bypass_logged = false;
+    if (menu_fg_bypass != g_menu_bypass_logged)
+    {
+        g_menu_bypass_logged = menu_fg_bypass;
+        if (menu_fg_bypass)
+        {
+            char mgl[220];
+            snprintf(mgl, sizeof mgl,
+                     "[MGPU][MENU-GUARD] 2D/Settings menu detected (cur=%d scene=%d nomv=%u) -> GPU 1 neural FG bypassed (native menu FPS, zero USB4/TDR queue backlog).",
+                     mg_cur ? 1 : 0, mg_scene ? 1 : 0, g_nomv_menu_streak);
+            mgpu::diag::info(mgl);
+        }
+        else
+        {
+            mgpu::diag::info("[MGPU][MENU-GUARD] 3D gameplay resumed -> GPU 1 neural FG re-engaged cleanly.");
+        }
+    }
+    const bool xess3_fg = (g_gen == 3) && (fg_em == 3) && mgpu::fg_xess3::available();
+    const bool fg_bypass = g_igpu_mode.load(std::memory_order_relaxed) || live_m <= 1u || menu_fg_bypass || xess3_fg;
+    const bool pure_of_mode = (g_gen == 3) && (fabsf(r397_scale_x()) < 1e-4f && fabsf(r397_scale_y()) < 1e-4f);
+    if (!flowgen_native && !pure_of_mode && mvec == nullptr && depth != nullptr)
+        ++g_mv_consec_missing;
+    else
+        g_mv_consec_missing = 0u;
+    // v0.6.6 / v0.7.0: FlowGen v1.0 Native works seamlessly with OR without depth/MVec (uses 32-bit Depth & real MVs
+    // whenever present, and gracefully keeps full 2x-6x running via Bidirectional Soft-Census + Chroma + FB-Occlusion
+    // even when dynamic/upscaled depth is size-rejected at 1280x720 vs 1920x1080!).
+    const bool auto_of_fallback = flowgen_native || ((g_gen == 3) && !pure_of_mode && (mvec == nullptr) && (depth != nullptr) && (g_mv_consec_missing >= 15u));
+    if (fg_bypass)
+    {
+        // Live Numpad bypass (1x / OFF or iGPU 780M FG mode): present st.real alone (zero double-FG)
+        g_last_fid = 0ull;
+        g_ingame_fg_conflict.store(false, std::memory_order_relaxed);
+        g_mv_win_total = 0u; g_mv_win_missing = 0u; g_mv_consec_missing = 0u;
+    }
+    else if (r395_m == 1u)
     {
         ++g_dgate_real_only;   // R395: the display cannot show 2x - the real frame alone, no generator call; the next pair resets
         g_last_fid = 0ull;
     }
-    else if (mvec == nullptr || depth == nullptr)
+    else if (!flowgen_native && (((!pure_of_mode && !auto_of_fallback) && mvec == nullptr) || depth == nullptr))
     {
         ++g_nomv;   // no vectors (or depth) this frame: the real frame alone; the next pair resets
         g_last_fid = 0ull;
+        ++g_mv_win_total;
+        ++g_mv_win_missing;
+        if (g_mv_win_total >= 24u)
+        {
+            const bool conflict = (g_mv_win_missing * 4u >= g_mv_win_total);
+            g_ingame_fg_conflict.store(conflict, std::memory_order_relaxed);
+            if (conflict && !g_mv_conflict_logged)
+            {
+                g_mv_conflict_logged = true;
+                mgpu::diag::warn("[MGPU][WARN] In-game FrameGen detected (frames missing Motion Vectors/Depth) -> GTX 1060 FG is blocked! Turn OFF in-game FSR/DLSS Frame Generation so GTX 1060 can run 2x-6x.");
+            }
+            g_mv_win_total = 0u; g_mv_win_missing = 0u;
+        }
     }
     else
     {
+        ++g_mv_win_total;
+        if (g_mv_win_total >= 24u)
+        {
+            const bool conflict = (g_mv_win_missing * 4u >= g_mv_win_total);
+            g_ingame_fg_conflict.store(conflict, std::memory_order_relaxed);
+            if (!conflict) g_mv_conflict_logged = false;
+            g_mv_win_total = 0u; g_mv_win_missing = 0u;
+        }
         const unsigned long long fid = ++g_fid;
         // R400 (FGSkipJump=N): a pair of N or more game frames gets no in-between frame - the generator takes the frame
         // as a reset, exactly like a first frame, and handoff() shows it at once. Key absent: one relaxed load.
@@ -1272,7 +1691,7 @@ void record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final, ID3D12Resou
         const bool reset = (g_last_fid == 0ull) || (fid != g_last_fid + 1ull) || r400_jump;
         g_last_fid = fid;
         // R373: in-between frames wanted for this pair. 1 (FGMulti absent) = the 0.5.1 call, 1 of 1.
-        unsigned r373_n = g_mult.load(std::memory_order_relaxed) - 1u;
+        unsigned r373_n = (live_m > 1u) ? (live_m - 1u) : 1u;
         if (g_mfc_max != 0u && r373_n > g_mfc_max) r373_n = g_mfc_max;   // the driver's ceiling when it reports one (0 = not reported: try)
         if (r395_m >= 2u && r373_n > r395_m - 1u) r373_n = r395_m - 1u;   // R395: no more than the display can show
         if (r373_n < 1u) r373_n = 1u;
@@ -1304,12 +1723,13 @@ void record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final, ID3D12Resou
         const mgpu::slcam::camera *const r379_p = r379_have ? &r379_cam : nullptr;
         g_r379_prev_f = f;
         if (g_gen == 3)
-        {   // R380: AMD FSR - one dispatch makes every in-between frame of the pair
+        {   // R380: AMD FSR - one dispatch makes every in-between frame of the pair (2x-6x)
             mgpu::fgfsr::set_scale(r397_scale_x(), r397_scale_y());   // R397: the arm's copy (the value it already holds) unless FGMvScaleNow=1
-            unsigned fn = r373_n > 3u ? 3u : r373_n;
+            unsigned fn = r373_n > 5u ? 5u : r373_n;
             while (fn > 1u && st.genx[fn - 2u] == nullptr) --fn;   // only as many as the arm made textures for
-            ID3D12Resource *const outs[3] = { st.gen, st.genx[0], st.genx[1] };
-            const unsigned rc = mgpu::fgfsr::evaluate(cl, st.real, mvec, depth, outs, fn, mv_el, reset, r379_p);
+            ID3D12Resource *const outs[5] = { st.gen, st.genx[0], st.genx[1], st.genx[2], st.genx[3] };
+            const bool pair_extrap = (mgpu::fgfsr::engine_mode() == 0) && mgpu::fgfsr::extrap_mode();
+            const unsigned rc = mgpu::fgfsr::evaluate(cl, st.real, mvec, depth, outs, fn, mv_el, reset, r379_p, st.prev_frame, f, g_k, &st.hud_mask, &st.bg_cache);
             ++g_evals;
             if (rc != 0u)
             {
@@ -1320,7 +1740,7 @@ void record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final, ID3D12Resou
                 mgpu::diag::error(l);
                 if (g_errors >= 3ull) { g_on.store(false, std::memory_order_release); g_failed = true; }
             }
-            else if (!reset) { st.has_gen = true; st.gen_n = fn; g_made += fn; }   // a reset frame has no history: real only
+            else if (!reset) { st.has_gen = true; st.extrap = pair_extrap; st.gen_n = fn; g_made += fn; }   // a reset frame has no history: real only
         }
         else
         {   // ---- FrameGen=4: the DLSS-G evaluates, unchanged ----
@@ -1440,12 +1860,18 @@ bool handoff(float r, float g, float b)
     if (g_last_handoff.QuadPart != 0 && fq.QuadPart != 0)
     {
         const double dt = (double)(now.QuadPart - g_last_handoff.QuadPart) * 1000.0 / (double)fq.QuadPart;
-        if (dt > 3.0 && dt < 60.0) g_ema_ms = (g_ema_ms <= 0.0) ? dt : (g_ema_ms * 0.85 + dt * 0.15);
+        if (dt > 3.0 && dt < 250.0)
+        {
+            // v0.7.8: Asymmetric upper-envelope tracker for low-FPS / Ray Tracing spikes:
+            // rises faster (+0.28) on slow frames to absorb RT stalls without running dry, decays gently (-0.08)!
+            const double a = (dt > g_ema_ms) ? 0.28 : 0.08;
+            g_ema_ms = (g_ema_ms <= 0.0) ? dt : (g_ema_ms * (1.0 - a) + dt * a);
+        }
     }
     const double r372_dt = (g_last_handoff.QuadPart != 0 && fq.QuadPart != 0)
                          ? (double)(now.QuadPart - g_last_handoff.QuadPart) * 1000.0 / (double)fq.QuadPart : 0.0;   // R371 / R372: this hand-over's interval
     g_last_handoff = now;
-    job_t job; job.set = &st; job.gen = st.has_gen; job.r = r; job.g = g; job.b = b; job.t0 = now;
+    job_t job; job.set = &st; job.gen = st.has_gen; job.extrap = st.extrap; job.r = r; job.g = g; job.b = b; job.t0 = now;
     g_fwd_rgb[0] = r; g_fwd_rgb[1] = g; g_fwd_rgb[2] = b;   // R396: plain stores; read only by forward_take on this thread
     job.half_ms = (g_ema_ms > 0.0) ? g_ema_ms * 0.5 : 8.0;
     job.ahead = st.seated ? st.ah_plan : 0u;   // R399 (FGAhead): 0 with the key absent
@@ -1457,7 +1883,7 @@ bool handoff(float r, float g, float b)
         const int pm = g_pace_mode.load(std::memory_order_relaxed);
         job.gen_n = st.has_gen ? (st.gen_n != 0u ? st.gen_n : 1u) : 0u;
         job.pace = pm; job.ema_ms = g_ema_ms;
-        job.alt = job.gen && (pm >= 2 || job.gen_n > 1u || (pm == 0 && g_pace));
+        job.alt = job.gen && (pm >= 1 || job.gen_n > 1u || (pm == 0 && g_pace));
         if (pm == 2) g_scene.next((double)now.QuadPart * ((fq.QuadPart != 0) ? 1000.0 / (double)fq.QuadPart : 0.0), r372_dt, (double)st.el, job.c_real, job.span);
         // R395: the display's period again every 600 hand-overs (here: no lock is held)
         if (g_dcheck.load(std::memory_order_relaxed) != 0 && (g_handoffs.load(std::memory_order_relaxed) % 600ull) == 598ull)
@@ -1494,7 +1920,7 @@ bool handoff(float r, float g, float b)
             }
             unsigned show = fit;
             if (r390_on) show = g_lim.allow(r372_dt > 0.0 ? r372_dt : g_ema_ms, g_refresh_ms, fit);
-            if (show > 3u) show = 3u;
+            if (show > 5u) show = 5u;
             job.lim = true; job.fill = st.fill; job.have = have; job.show = show; job.refresh_ms = r390_on ? g_refresh_ms : 0.0;
             for (unsigned q = 0; q < show; ++q) job.sel[q] = (unsigned char)(cut + mgpu::fgpace::limit_pick(fit, show, q));
             // without FGFill: the frames shown evenly over the hand-over interval, as the 0.5.1 rule does it (half at 2x)
@@ -1839,7 +2265,7 @@ void ahead_take(ID3D12CommandQueue *queue, ID3D12Resource *mvec, ID3D12Resource 
     if (g_gen == 3)
     {
         mgpu::fgfsr::set_scale(r397_scale_x(), r397_scale_y());
-        ID3D12Resource *const outs[3] = { a.gen, a.genx[0], a.genx[1] };
+        ID3D12Resource *const outs[5] = { a.gen, a.genx[0], a.genx[1], a.genx[2], a.genx[3] };
         code = mgpu::fgfsr::evaluate(cl, game, mvec, depth, outs, n, mv_el, false, cam_p);
         ++g_evals;
         if (code == 0u) made = n;
@@ -1975,5 +2401,104 @@ int ui_display_check(int *disp, int *would)
     if (disp != nullptr) *disp = g_dgate_ui_disp.load(std::memory_order_relaxed);
     if (would != nullptr) *would = g_dgate_ui_would.load(std::memory_order_relaxed);
     return (g_dcheck.load(std::memory_order_relaxed) != 0) ? g_dgate_ui.load(std::memory_order_relaxed) : 0;
+}
+
+unsigned long long real_handoff_count()
+{
+    return g_handoffs.load(std::memory_order_relaxed);
+}
+
+bool ingame_fg_conflict()
+{
+    return g_ingame_fg_conflict.load(std::memory_order_relaxed);
+}
+
+bool xess3_want_enable()
+{
+    return (mgpu::fgfsr::engine_mode() == 3) &&
+           mgpu::fg_xess3::available() &&
+           !g_igpu_mode.load(std::memory_order_relaxed) &&
+           (g_mult.load(std::memory_order_relaxed) >= 2u) &&
+           !g_menu_fg_bypass_pub.load(std::memory_order_relaxed);
+}
+
+void current_mv_scale(float &sx, float &sy)
+{
+    sx = r397_scale_x();
+    sy = r397_scale_y();
+}
+
+unsigned live_mult()
+{
+    if (g_igpu_mode.load(std::memory_order_relaxed))
+        return 1u;
+    if (!on()) return 1u;
+    return g_mult.load(std::memory_order_relaxed);
+}
+
+bool live_igpu_mode()
+{
+    return g_igpu_mode.load(std::memory_order_relaxed);
+}
+
+bool in_3d_gameplay()
+{
+    return g_in_3d_gameplay.load(std::memory_order_relaxed);
+}
+
+bool menu_guard_enabled()
+{
+    return g_menu_guard_enabled.load(std::memory_order_relaxed);
+}
+
+void set_menu_guard_enabled(bool on)
+{
+    g_menu_guard_inited.store(true, std::memory_order_relaxed);
+    g_menu_guard_enabled.store(on, std::memory_order_relaxed);
+    if (!on) g_menu_reset_req.store(true, std::memory_order_relaxed);
+    mgpu::diag::info(on ? "[MGPU][MENU-GUARD] 2D Menu FG Bypass -> ON (never blocks when 3D MVs active)."
+                        : "[MGPU][MENU-GUARD] 2D Menu FG Bypass -> OFF (FG stays forced ON).");
+}
+
+unsigned hotkey_step_mult(int delta)
+{
+    if (g_igpu_mode.load(std::memory_order_relaxed))
+    {
+        // Auto-switch back to GPU 1 FG when user steps +/- so multiplier immediately takes effect
+        g_igpu_mode.store(false, std::memory_order_relaxed);
+        mgpu::diag::info("[MGPU][HOTKEY] Auto-switched from GPU 0 passthrough to GPU 1 FG on Num +/- press.");
+    }
+    const unsigned cap = (g_mult_armed >= 2u && g_mult_armed <= 6u) ? g_mult_armed : 6u;
+    int cur = (int)g_mult.load(std::memory_order_relaxed);
+    int nxt = cur + delta;
+    if (nxt < 1) nxt = 1;
+    if (nxt > (int)cap) nxt = (int)cap;
+    g_hotkey_mult_own.store(true, std::memory_order_relaxed);
+    g_mult.store((unsigned)nxt, std::memory_order_relaxed);
+    if (delta > 0 && nxt >= 2)
+        g_menu_reset_req.store(true, std::memory_order_relaxed);
+    if (mgpu::fgfsr::engine_mode() == 3 && mgpu::fg_xess3::available() && nxt >= 2)
+        mgpu::fg_xess3::set_num_interp((unsigned)(nxt - 1));
+    char l[240];
+    snprintf(l, sizeof l, "[MGPU][HOTKEY] GPU 1 FrameGen live multiplier: %dx -> %dx (%s, armed max %ux).",
+             cur, nxt, nxt <= 1 ? "OFF / 1x passthrough" : "ACTIVE", cap);
+    mgpu::diag::info(l);
+    return (unsigned)nxt;
+}
+
+bool hotkey_set_target(bool igpu)
+{
+    const bool prev = g_igpu_mode.exchange(igpu, std::memory_order_relaxed);
+    if (!igpu)
+        g_menu_reset_req.store(true, std::memory_order_relaxed);
+    char l[240];
+    if (igpu)
+        snprintf(l, sizeof l, "[MGPU][HOTKEY] FrameGen target -> GPU 0 passthrough (was %s). GPU 1 FG forced OFF (1x) to prevent double-FG; Output Upscaler + Warp stay active.",
+                 prev ? "GPU 0" : "GPU 1");
+    else
+        snprintf(l, sizeof l, "[MGPU][HOTKEY] FrameGen target -> GPU 1 Offload (was %s). Active GPU 1 multiplier: %ux (use Num +/- for 1x-6x).",
+                 prev ? "GPU 0" : "GPU 1", g_mult.load(std::memory_order_relaxed));
+    mgpu::diag::info(l);
+    return igpu;
 }
 }

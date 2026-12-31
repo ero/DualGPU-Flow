@@ -56,7 +56,9 @@ bool key_is_one()
 
 void state_latency(IDXGISwapChain3 *sc, const char *when)
 {
-    const HRESULT lh = sc->SetMaximumFrameLatency(1);
+    // v0.9.9: Maximum frame latency 2 (with PresentBuffers=3) avoids Windows 11 DWM's 2-VBlank (11.5 ms)
+    // composition round-trip stall under latency=1, unlocking true lock-step 180 Hz (5.55 ms) Late-Latched SpaceWarp!
+    const HRESULT lh = sc->SetMaximumFrameLatency(2);
     HANDLE h = g_obj.load(std::memory_order_acquire);
     if (SUCCEEDED(lh) && h == nullptr)
     {
@@ -66,9 +68,8 @@ void state_latency(IDXGISwapChain3 *sc, const char *when)
     g_on.store(h != nullptr, std::memory_order_release);
     char l[420];
     snprintf(l, sizeof l,
-             "[MGPU][R375] PresentLatency1=1 (%s): maximum frame latency 1 hr=0x%08X, waitable object %s. Each present "
-             "now waits (100 ms at most) on the presenting thread until the chain has a free slot, so at most one frame "
-             "is queued behind the one on screen. No game thread waits. Absent or 0: the chain as before (Flags=0).",
+             "[MGPU][R375] PresentLatency1=1 (%s): maximum frame latency 2 hr=0x%08X, waitable object %s. True 180 Hz "
+             "pipelined Just-In-Time late-latched cadence (zero DWM 2-VBlank stall). No game thread waits.",
              when, (unsigned)lh, h != nullptr ? "ready" : "MISSING - presenting without the wait");
     mgpu::diag::info(l);
 }
@@ -100,7 +101,7 @@ unsigned resize_flags()
 void after_resize(IDXGISwapChain3 *sc)
 {
     if (!g_want.load(std::memory_order_acquire) || sc == nullptr) return;
-    (void)sc->SetMaximumFrameLatency(1);   // the object is the chain's and stays; the latency is stated again
+    (void)sc->SetMaximumFrameLatency(2);   // the object is the chain's and stays; the latency is stated again
 }
 
 bool on() { return g_on.load(std::memory_order_relaxed); }

@@ -1,4 +1,171 @@
-# Neural Coprocessor
+# DualGPU Flow v1.3.3
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Fork of Neural-coprocessor v0.7.0](https://img.shields.io/badge/upstream-Neural--coprocessor%20v0.7.0-teal.svg)](https://github.com/maohgad-web/Neural-coprocessor/releases/tag/0.7.0)
+[![DirectX 12](https://img.shields.io/badge/API-DirectX%2012%20%7C%20ReShade%20API%2020-orange.svg)](https://github.com/crosire/reshade/releases/tag/v6.8.0)
+[![Pascal SM 6.4 DP4a](https://img.shields.io/badge/GPU1-Pascal%20SM%206.4%20DP4a%20INT8-76b900.svg)](#benchmarks-gtx-1060-6gb-gp106)
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
+
+**DualGPU Flow** is an open-source fork of **[maohgad-web/Neural-coprocessor (`v0.7.0`)](https://github.com/maohgad-web/Neural-coprocessor/releases/tag/0.7.0)** (MIT, by Marcelo Guibout) that turns a secondary GPU — such as an **older NVIDIA GeForce GTX 1060 6GB (Pascal SM 6.4, DP4a INT8) over USB4/PCIe** — into a dedicated **2×–6× Frame Generation, Smooth 3D FrameWarp, and Upscaling coprocessor** while your primary GPU (e.g. **AMD Radeon 780M iGPU**) renders the game.
+
+> *ReShade add-on (`mgpu_bridge.addon64`) — log prefix `[MGPU]` in `ReShade.log`.*
+
+---
+
+## Why This Project Exists & Why Your Contributions Matter
+
+Most modern ML Frame Generation solutions require RTX 40/50 or RDNA 3/4 hardware, leaving millions of older **Pascal/Turing GTX cards** idle or unusable as secondary coprocessors.
+
+DualGPU Flow solves this in two ways:
+1. **Ultra-fast, L2-resident DP4a INT8 FrameGen on GTX hardware:**
+   Our custom Split-Network (`StatFusion-DP4a v3.3`) compresses to just **298 KB** — fitting **5× inside a GTX 1060's 1.5 MB L2 cache**. The heavier encoder runs only **1× per real frame**, while the lightweight decoder runs per interpolated frame, making **6× FG 2.2× faster** than single-pass networks!
+2. **Capture & train your own per-game model right beside the game:**
+   Using **MGPU Neural Studio** (`Num 5` / `Num 2` async `.mgpuq` quadruplet capture of RGB + 3D Depth + 3D Motion Vectors), anyone can train a specialized, ultra-fast INT8 DP4a model tailored to their GPU and game.
+
+### Honest Limitations — Where We Need Community Help
+
+This repository is being published specifically to invite collaborators:
+- **Training data diversity:** The shipped `StatFusion-DP4a v3.3` weights (`models/statfusion_v3/mgpu_statfusion_v3_dp4a.bin`) were trained mainly on *Cyberpunk 2077* captures. **Per-game and multi-game datasets are urgently needed** so models generalize better across Unreal Engine 5, REDengine, Frostbite, and custom engines.
+- **Close-up moving NPCs & faces:** Disocclusion ghosting behind fast-moving close characters/limbs remains the hardest unsolved artifact at low base FPS (`~8–15 FPS`). Better loss functions, disocclusion heads, and diverse training captures can directly fix this.
+- **Dual-GPU optimization of RIFE & XeSS-FG:** Both `RIFE v4.25-lite` and `Intel XeSS-FG 3.0.2` have already been tuned for our GTX 1060 dual-GPU pipeline — further kernel, quantization, and pacing wins are welcome.
+
+**See [CONTRIBUTING.md](CONTRIBUTING.md)** for how to submit improved per-game/multi-game models, shader optimizations, or game-compatibility reports.
+
+---
+
+## Three Secondary-GPU FrameGen Engines (Optimized for Dual-GPU GTX 1060)
+
+All three engines run completely on **GPU 1** and are selectable live in-game via **`Num 0`**:
+
+| Engine | Multiplier | Tech & Dual-GPU Optimizations | Motion Vectors | External DLLs Required |
+|---|---|---|---|---|
+| **Engine 1: StatFusion-DP4a v3.3** *(custom trainable)* | `2×–6×` | True **Split-Network** (`1×` encoder + `N×` decoder), 3-scale coarse-to-fine flow refinement, adaptive `3×3` signed gather kernel, VGG perceptual QAT INT8, `LDG.E.128` packed weights (**298 KB**). Live `Num 7` A/B toggle vs `v0.9.3`. | 3D MV + Depth + RGB | None (weights included) |
+| **Engine 2: RIFE v4.25-lite DP4a** *(default)* | `2×–6×` | Native HLSL SM 6.4 `dot4add_i8packed` port of [`hzwer/Practical-RIFE v4.25`](https://github.com/hzwer/Practical-RIFE) with **SmoothQuant per-channel INT8 calibration** (`0.00 ms` GPU overhead, **`+4.9 dB`** hard-motion parity vs uncalibrated INT8) and **4-Block Turbo preset** (`960×544`, **`1.7×` faster** than 5-block while keeping sharpness). | RGB-only (works even without 3D MV!) | None (weights included) |
+| **Engine 3: Intel XeSS-FG 3.0.2 + XeLL 1.3.2** | `2×–4×` | Opt-in HWND proxy swapchain wrap (`XeSSFGWrap`) running Intel's official [`XeSS-FG 3.0.2`](https://github.com/intel/xess/releases/tag/v3.0.2) + `XeSS-SR 3.0.2` directly on GPU 1 without breaking DirectComposition for RIFE/StatFusion. | 3D MV + Depth + RGB | **User-supplied** official DLLs (`libxess.dll`, `libxess_fg.dll`, `libxell.dll`) |
+
+Plus **LSFG-Grade Smooth 3D Perspective FrameWarp (`[Num 3]`):** isolated 1000 Hz `mgpu_rawmouse` helper (zero `WM_INPUT` theft), leaky integrator (`exp(-dt / tau)`), radial `tanh` soft-clamp, pinhole `atan` 3D rotation, and 4-frame temporal yaw border history.
+
+---
+
+## Benchmarks (GTX 1060 6GB `GP106`, Pascal SM 6.4)
+
+### 1. Trainable `StatFusion-DP4a` Quality Evolution (80 Held-Out Frames)
+
+*Source: [`models/statfusion_v3/benchmark_report_v3.json`](models/statfusion_v3/benchmark_report_v3.json) (Cyberpunk 2077 `.mgpuq` validation set, CUDA QAT INT8 export).*
+
+| Model | Full PSNR ↑ | Full SSIM ↑ | Disocc PSNR ↑ | LiveGP PSNR ↑ | VGG Dist ↓ | Edge L1 ↓ | Temp Flicker ↓ | INT8 Weights |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `FlowGen v0.9.3` (baseline) | 29.57 dB | 0.8308 | 25.75 dB | 25.08 dB | 0.4697 | 0.00672 | 0.03077 | — |
+| `StatFusion-DP4a v2.1` (INT8) | **30.75 dB** | 0.8543 | **27.46 dB** | 26.39 dB | 0.4226 | 0.00571 | 0.02635 | — |
+| **`StatFusion-DP4a v3.3` (Split-Net, FP32)** | 30.71 dB | 0.8581 | 27.38 dB | **26.47 dB** | 0.4187 | 0.00545 | 0.02608 | — |
+| **`StatFusion-DP4a v3.3` (Split-Net, INT8 QAT)** | 30.73 dB | **0.8585** | 27.38 dB | 26.45 dB | **0.4165** | **0.00544** | **0.02607** | **298 KB** (`288,192` INT8 + `924` FP32) |
+
+Key gains of **`StatFusion-DP4a v3.3` INT8 QAT** vs `v0.9.3` baseline:
+- **+1.17 dB Full PSNR / +1.63 dB Disocclusion PSNR / +1.37 dB Live Gameplay PSNR**
+- **+0.0276 SSIM**, **-19.1% Edge L1 error**, **-15.3% Temporal Flicker**
+- **2.2× faster at 6× FG** (Split-Network encoder cached 1× per real frame)
+- **12.8 ms total for 4× FG @ 640×360** on GTX 1060 6GB (`R87` accuracy `98.22%`, `LDG.E.128` packing)
+
+### 2. Head-to-Head Speed, 6× FPS Ceiling & Responsiveness (GTX 1060 6GB `GP106`, Pascal SM 6.4)
+
+*Measured directly on an **NVIDIA GeForce GTX 1060 6GB** via `tools/bench_sf3_dx12.cpp`, `tools/bench_rife_dx12.cpp`, `tools/bench_xefg_dx12.cpp`, and live Cyberpunk 2077.*
+
+| Engine / Preset | Enc (1×) | Sub / Dec | 2× Total | 4× Total | 6× Total | 6× FPS Ceiling | Notes / Quality |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **`StatFusion-DP4a v3.3`** (`FAST 640×360 → 1080p`) | — | — | — | **12.8 ms** | — | — | `298 KB` INT8 (L2-resident), `R87 98.22%`, `2.2×` faster 6× FG vs single-pass |
+| **`StatFusion-DP4a v3.3`** (`QUAL 768×432 → 1080p`) | 2.35 ms | 4.82 ms | 7.17 ms | 16.82 ms | **26.47 ms** | **226.7 FPS** | `1080p` apply: `0.48 ms`, `LDG.E.128` packed weights |
+| **`RIFE v4.25-lite DP4a`** (`Turbo 4-Blk 960×544`, default) | 0.90 ms | 4.08 ms | **4.98 ms** | 13.14 ms | **21.28 ms** | **281.9 FPS** | SmoothQuant INT8: **`+4.9 dB`** hard-motion parity, **`1.7×` faster** than 5-blk, PSNR `36.64 dB` |
+| **`RIFE v4.25-lite DP4a`** (`Turbo 4-Blk HQ 1280×720`) | 1.76 ms | 5.26 ms | 7.02 ms | 17.54 ms | **28.05 ms** | **213.9 FPS** | Sharpest RIFE preset: PSNR `38.01 dB` (`bar_close_npcs`) |
+| **`RIFE v4.25-lite DP4a`** (`Full 5-Blk 960×544`) | 0.89 ms | 7.40 ms | 8.28 ms | 23.08 ms | 37.88 ms | 158.4 FPS | All 5 IFBlocks: PSNR `37.40 dB` (`bar_close_npcs`) |
+| **`Intel XeSS-FG 3.0.2 + XeLL 1.3.2`** (`1080p HDR10`, live) | — | — | **12.0 ms** eval | — | — | — | `1200` handoffs, `0` eval errors; `15.1 MB` buf + `92.6 MB` tex heap (`1360.7 MB` total VRAM) |
+
+> **Responsiveness & Input Latency:** `Smooth 3D FrameWarp` (`v1.0.0`+) cuts FrameWarp queue latency by **`3.9×`** (`D3D12_COMMAND_QUEUE_PRIORITY_HIGH` + micro-chunked async queue), driven by an isolated **`1000 Hz`** `mgpu_rawmouse` passive observer (zero `WM_INPUT` theft) with **`160–180 Hz`** late-latched reprojection on GPU 1.
+
+> **Speed Is Solved — Quality Is Where You Can Help Most:** A 2016 Pascal **GTX 1060 6GB** already achieves **21–28 ms for full 6× FrameGen (`214–282 FPS` ceiling)** with `2×` under **5–7 ms**. The biggest remaining headroom is **visual quality** — especially close-up moving NPCs/faces, disocclusion halos at low base FPS (`~8–15 FPS`), and multi-game generalization beyond *Cyberpunk 2077*. **Your `.mgpuq` captures, retrained weights, and shader PRs can dramatically push quality forward while keeping these speeds!**
+
+---
+
+## Train Your Own Per-Game FrameGen Model (3 Steps)
+
+1. **Capture real gameplay quadruplets** (RGB + 3D Depth + 3D Motion Vectors, zero-stall async):
+   - Play challenging scenes (fast camera turns, close pedestrians, foliage, dark interiors).
+   - Press **`Num 5`** for a 6-frame burst, or **`Num 2`** to auto-record every 5 seconds.
+   - Captures are saved under: `%USERPROFILE%\MGPU_Datasets\<GameName>\`
+2. **Launch MGPU Neural Studio (GUI) or CLI Trainer:**
+   ```powershell
+   cd <path-to-DualGPU-Flow>
+   tools\.venv_cuda\Scripts\python.exe tools\mgpu_neural_studio.py
+   ```
+   *(CLI alternative: `tools\.venv_cuda\Scripts\python.exe tools\train_statfusion_v3.py`)*
+3. **Deploy, A/B Compare & Contribute:**
+   - Copy the exported INT8 DP4a weights (`mgpu_statfusion_v3_dp4a.bin`) beside `mgpu_bridge.addon64`.
+   - Relaunch the game and press **`Num 7`** to A/B compare live!
+   - Submit improved weights + `benchmark_report.json` via Pull Request — see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+---
+
+## Hotkey Reference (`NumLock ON` for Numpad)
+
+| Key | Action |
+|---|---|
+| `,` / `Num ,` | **Toggle Fullscreen Bridge & Upscale ON/OFF** (default STANDBY; auto-focuses game window) |
+| `Num 0` | Open/Close **DualGPU Flow Control Panel** (engine selector, multipliers, FrameWarp, Default/Save slots) |
+| `Num 1` | Open/Close **In-Game README & GPU Model Training Guide** |
+| `Num +` / `Num -` | Step GPU 1 FrameGen Multiplier: `1× (OFF) → 2× → 3× → 4× → 5× → 6×` |
+| `Num *` / `Num /` | GPU 1 FrameGen ON (`*`) vs GPU 0 Passthrough (`/`) |
+| `Num 3` | Toggle **Smooth 3D FrameWarp** |
+| `Num 7` | A/B Toggle **StatFusion-DP4a v3.3 Split-Network** vs FlowGen v0.9.3 |
+| `Num 9` / `Num 6` | FPS Counter HUD (`Num 9`) / Dual-GPU Latency & FrameWarp HUD (`Num 6`) |
+| `Num 5` / `Num 2` | Capture **6-frame training burst** (`Num 5`) / **Auto-capture every 5s** (`Num 2`) |
+| `Ins` / `Home` / `End` | OptiScaler / AMD-NR Menu (`Ins`) / AMD-NR Toggle (`Home`) / iGPU FG Toggle (`End`) |
+| `Ctrl+Home` / `PgDn` / `Del` | ReShade GPU 0 (`Ctrl+Home`) / ReShade GPU 1 (`PgDn`) / NoExcuse-FG (`Del`) |
+| `Ctrl+Alt+F6` | Alternate Peek/Hide toggle for GPU 1 overlay |
+
+### Smooth 3D FrameWarp `mgpu.ini` Keys
+
+```ini
+BridgeAutoStart=0
+FGMulti=1
+Gpu1FrameWarp=0
+FrameWarpGain=1.00
+FrameWarpSensX=0.35
+FrameWarpSensY=0.35
+FrameWarpTauMs=45.0
+FrameWarpMaxPx=96.0
+FrameWarpSmoothMs=3.0
+FrameWarpOverscanPct=1.5
+MenuGuard=1
+```
+
+*Tip: Tune `Sens X/Y` (~10 seconds once per game) in **`Num 0`** to match your mouse DPI and in-game sensitivity. `Tau` of `35–65 ms` works best for `3×–6×` FrameGen.*
+
+---
+
+## Tested Companion Ecosystem & Pinned Upstream Versions
+
+See [`workarounds/game-quirks.md`](workarounds/game-quirks.md) for the **18-game live verification matrix** and [`tools/audit_amdnr_games.ps1`](tools/audit_amdnr_games.ps1) for automated fleet hygiene checks.
+
+| Component | Exact Pinned Version | License | Bundled? | Role |
+|---|---|---|---|---|
+| **[maohgad-web/Neural-coprocessor](https://github.com/maohgad-web/Neural-coprocessor/releases/tag/0.7.0)** | `0.7.0` | MIT | Foundation | Upstream dual-GPU ReShade D3D12 bridge |
+| **[crosire/reshade](https://github.com/crosire/reshade/releases/tag/v6.8.0)** | `v6.8.0` (API 20) | BSD-3-Clause | Headers at CI build | Add-on API & dual effect runtimes |
+| **[hzwer/Practical-RIFE](https://github.com/hzwer/Practical-RIFE)** | `v4.25` | MIT | INT8 DP4a weights | Optical flow converted to `assets/mgpu_rife_v425_dp4a.bin` |
+| **[intel/xess](https://github.com/intel/xess/releases/tag/v3.0.2)** | `v3.0.2` (`XeLL 1.3.2`) | Intel SDK | **No** (runtime load) | Optional Engine 3 (`XeSS-FG 3.0.2`) & GPU 1 `XeSS-SR` |
+| **[3zwr1/AMD-NR---OptiScaler](https://github.com/3zwr1/AMD-NR---OptiScaler/releases/tag/v0.3.5.8-Final)** | `v0.3.5.8-Final` | GPL-3.0 | **No** (external) | Optional separate GPU 0 upscaling/NR companion |
+| **[versodv/NoExcuse-FG](https://github.com/versodv/NoExcuse-FG/releases/tag/v1.7.3)** | `v1.7.3` | Source-available | **No** (external) | Optional separate GPU 0 RDNA ML FG companion |
+| **[GameTechDev/PresentMon](https://github.com/GameTechDev/PresentMon/releases/tag/v2.6.0)** | `v2.6.0` | MIT | Yes (`tools/latency_tools/`) | Dual-GPU frame pacing & latency capture |
+
+> **License & Legal:** DualGPU Flow is licensed under the **MIT License** (preserving original copyright by Marcelo Guibout in [`LICENSE`](LICENSE)). Full third-party texts are in [`THIRD_PARTY.md`](THIRD_PARTY.md). **No proprietary NVIDIA, Intel, or AMD DLLs and no GPL code are redistributed here.** Designed exclusively for offline/single-player games — never inject into online multiplayer or anti-cheat titles.
+
+---
+
+## Credits & Acknowledgements
+
+Full attribution, upstream history, and AI-assisted development disclosure live in [`ACKNOWLEDGEMENTS.md`](ACKNOWLEDGEMENTS.md) and [`CONTRIBUTORS.md`](CONTRIBUTORS.md).
+
+---
+
+# Neural Coprocessor (Upstream History)
 
 **A second GPU runs a game's DLSS Neural Rendering while the first one renders the game.**
 

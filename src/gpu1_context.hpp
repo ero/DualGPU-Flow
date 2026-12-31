@@ -112,6 +112,12 @@ namespace mgpu::gpu1
     // The GAME's HWND the visual is rooted on, for the live panel's input
     // mapping. NULL until set_game_hwnd has run.
     void *dcomp_game_hwnd();
+    // v0.6.1: Keeps Gpu1Upscale=1 borderless overlay locked 1:1 to physical monitor bounds
+    // across Alt-Tab, DPI scaling (125%/150%), and display-mode changes without racing FG presents.
+    void sync_overlay_monitor_fit(HWND hwnd, bool force_reposition);
+    // v0.7.9: Re-binds visual content and commits DComposition after SetColorSpace1 so DWM
+    // immediately adopts the HDR10 PQ / scRGB metadata without presenting black frames.
+    void dcomp_recommit_after_colorspace(void *sc);
 
     void stream_shutdown();
 
@@ -183,6 +189,8 @@ namespace mgpu::gpu1
     //   present_last_fence_value: the fence value the calling thread's last present_frame
     //   signalled (0 = none / failed before the signal). Thread-local.
     void present_override(ID3D12Resource *src, D3D12_RESOURCE_STATES rest);
+    void present_depth_override(ID3D12Resource *dp, bool inverted);
+    void present_aux_override(ID3D12Resource *hud, ID3D12Resource *bg, ID3D12Resource *mv = nullptr);
     // R387 (FGPresentFree=1, set by fg::arm, cleared by fg::release): a present with an override source does not take
     // the stream lock once the geometry of this arm has been read under it (the first paced present). false = as before.
     void present_override_free(bool on);
@@ -1050,4 +1058,20 @@ void stream_poll();
 // the cycling clear colour - T5's liveness proof - keeps running as it always
 // has.
 bool stream_present_gate(unsigned long timeout_ms);
+
+// Custom bridge extensions:
+// - Gpu1Upscale=1: Catmull-Rom 16-tap upscaling blit in present_frame and native-monitor
+//   click-through borderless fullscreen window on GPU 1.
+// - Gpu1BindMeta=1: snapshot of GPU-1 unpacked DEPTH & TEXMOTIONVECTORS meta resources
+//   for binding into ReShade2's effect_runtime.
+bool gpu1_upscale_mode();
+bool bridge_auto_start();
+bool bridge_output_active();
+void set_bridge_output_active(bool on);
+bool toggle_bridge_output();
+bool present_vsync_enabled();
+void set_present_vsync(bool on);
+bool format_mismatch_paused();
+bool gpu1_meta_get(unsigned long long &gen, void *&depth_res, unsigned &depth_fmt,
+                   void *&mvec_res, unsigned &mvec_fmt);
 }

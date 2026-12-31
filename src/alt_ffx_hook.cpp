@@ -71,10 +71,20 @@ const uint32_t UP_DISPLAY_RES_MVEC = 1u << 1, UP_MVEC_JITTERED = 1u << 2, UP_DEP
 typedef uint32_t (*pf_create)(void **context, void *desc, const void *memCb);
 typedef uint32_t (*pf_dispatch)(void **context, const void *desc);
 
-safetyhook::InlineHook g_h_create{};
-safetyhook::InlineHook g_h_dispatch{};
-pf_create g_t_create = nullptr;
-pf_dispatch g_t_dispatch = nullptr;
+struct HookSlot
+{
+    HMODULE mod = nullptr;
+    const wchar_t *name = L"";
+    safetyhook::InlineHook h_create{};
+    safetyhook::InlineHook h_dispatch{};
+    pf_create t_create = nullptr;
+    pf_dispatch t_dispatch = nullptr;
+};
+constexpr int kMaxFfxHooks = 4;
+HookSlot g_slots[kMaxFfxHooks];
+std::atomic<int> g_hook_count{0};
+std::atomic<unsigned> g_poll_ticks{0};
+thread_local int t_dispatch_depth = 0;
 uintptr_t g_self_lo = 0, g_self_hi = 0;
 std::atomic<bool> g_busy{false};
 std::atomic<int> g_tries{0};
@@ -102,18 +112,26 @@ bool d3d_state(uint32_t ffx_state, unsigned &out)
 {
     switch (ffx_state)
     {
-    case (1u << 4) | (1u << 2): out = (unsigned)D3D12_RESOURCE_STATE_GENERIC_READ; return true;
-    case 1u << 1: out = (unsigned)D3D12_RESOURCE_STATE_UNORDERED_ACCESS; return true;
-    case (1u << 3) | (1u << 2): out = (unsigned)(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); return true;
-    case 1u << 2: out = (unsigned)D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE; return true;
-    case 1u << 3: out = (unsigned)D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE; return true;
-    case 1u << 4: out = (unsigned)D3D12_RESOURCE_STATE_COPY_SOURCE; return true;
-    case 1u << 5: out = (unsigned)D3D12_RESOURCE_STATE_COPY_DEST; return true;
     case 1u << 0: out = (unsigned)D3D12_RESOURCE_STATE_COMMON; return true;
+    case 1u << 1: out = (unsigned)D3D12_RESOURCE_STATE_UNORDERED_ACCESS; return true;
+    case 1u << 5: out = (unsigned)D3D12_RESOURCE_STATE_COPY_DEST; return true;
     case 1u << 8: out = (unsigned)D3D12_RESOURCE_STATE_RENDER_TARGET; return true;
     case 1u << 9: out = (unsigned)D3D12_RESOURCE_STATE_DEPTH_WRITE; return true;
-    default: return false;
+    default: break;
     }
+    const uint32_t bits = ffx_state & ~1u;
+    const uint32_t allowed = (1u << 2) | (1u << 3) | (1u << 4) | (1u << 6);
+    if (bits != 0u && (bits & ~allowed) == 0u)
+    {
+        unsigned s = 0u;
+        if (bits & (1u << 2)) s |= (unsigned)D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        if (bits & (1u << 3)) s |= (unsigned)D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        if (bits & (1u << 4)) s |= (unsigned)D3D12_RESOURCE_STATE_COPY_SOURCE;
+        if (bits & (1u << 6)) s |= (unsigned)D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+        out = s;
+        return true;
+    }
+    return false;
 }
 
 template <class T> T rd(const unsigned char *b, size_t off) { T v; memcpy(&v, b + off, sizeof v); return v; }
@@ -200,7 +218,8 @@ void on_upscale(const unsigned char *b)
     }
 }
 
-uint32_t det_create(void **context, void *desc, const void *memCb)
+template <int Idx>
+uint32_t det_create_i(void **context, void *desc, const void *memCb)
 {
     if (!own_call(_ReturnAddress()) && desc != nullptr)
     {
@@ -208,43 +227,66 @@ uint32_t det_create(void **context, void *desc, const void *memCb)
         if (copy_bytes(desc, h, sizeof h) && rd<uint64_t>(h, 0) == TYPE_CREATE_UPSCALE)
             g_create_flags.store(rd<uint32_t>(h, 16), std::memory_order_relaxed);
     }
-    return g_t_create(context, desc, memCb);
+    return g_slots[Idx].t_create(context, desc, memCb);
 }
 
-uint32_t det_dispatch(void **context, const void *desc)
+template <int Idx>
+uint32_t det_dispatch_i(void **context, const void *desc)
 {
     if (own_call(_ReturnAddress()))
     {
         g_n_own.fetch_add(1ull, std::memory_order_relaxed);
-        return g_t_dispatch(context, desc);
+        return g_slots[Idx].t_dispatch(context, desc);
     }
-    g_n_dispatch.fetch_add(1ull, std::memory_order_relaxed);
-    if (desc != nullptr)
+    // v0.8.0: Re-entrancy guard prevents double-capture when loader forwards to upscaler DLL!
+    const bool outer = (t_dispatch_depth == 0);
+    ++t_dispatch_depth;
+    if (outer)
     {
-        unsigned char b[D_SIZE];
-        if (!copy_bytes(desc, b, 16)) g_n_fault.fetch_add(1ull, std::memory_order_relaxed);
-        else if (rd<uint64_t>(b, 0) == TYPE_DISPATCH_UPSCALE)
+        g_n_dispatch.fetch_add(1ull, std::memory_order_relaxed);
+        if (desc != nullptr)
         {
-            if (copy_bytes(desc, b, D_SIZE)) on_upscale(b);
-            else g_n_fault.fetch_add(1ull, std::memory_order_relaxed);
+            unsigned char b[D_SIZE];
+            if (!copy_bytes(desc, b, 16)) g_n_fault.fetch_add(1ull, std::memory_order_relaxed);
+            else if (rd<uint64_t>(b, 0) == TYPE_DISPATCH_UPSCALE)
+            {
+                if (copy_bytes(desc, b, D_SIZE)) on_upscale(b);
+                else g_n_fault.fetch_add(1ull, std::memory_order_relaxed);
+            }
         }
     }
-    return g_t_dispatch(context, desc);
+    const uint32_t rv = g_slots[Idx].t_dispatch(context, desc);
+    --t_dispatch_depth;
+    return rv;
 }
 
-void refuse(const char *why)
+static pf_create kCreateDetours[kMaxFfxHooks] = { &det_create_i<0>, &det_create_i<1>, &det_create_i<2>, &det_create_i<3> };
+static pf_dispatch kDispatchDetours[kMaxFfxHooks] = { &det_dispatch_i<0>, &det_dispatch_i<1>, &det_dispatch_i<2>, &det_dispatch_i<3> };
+
+bool is_bridge_own_ffx(HMODULE mod)
 {
-    g_h_create.reset(); g_h_dispatch.reset();
-    g_want.store(false, std::memory_order_release);
-    char l[360];
-    snprintf(l, sizeof l, "[MGPU][R381] FfxHook=1 REFUSED: %s. The FSR DLL is as it was; the bridge runs as it does without the key.", why);
-    mgpu::diag::error(l);
+    wchar_t p[MAX_PATH] = {};
+    if (GetModuleFileNameW(mod, p, MAX_PATH) == 0) return false;
+    for (wchar_t *q = p; *q; ++q) { if (*q >= L'A' && *q <= L'Z') *q = (wchar_t)(*q - L'A' + L'a'); }
+    return (wcsstr(p, L"\\mgpu\\") != nullptr);
 }
 #endif   // MGPU_ALT_HOOKS
 }   // namespace
 
 bool wanted() { return g_want.load(std::memory_order_relaxed); }
-bool pending() { return g_want.load(std::memory_order_relaxed) && !g_live.load(std::memory_order_relaxed); }
+bool pending()
+{
+    if (!g_want.load(std::memory_order_relaxed)) return false;
+#if defined(MGPU_ALT_HOOKS)
+    const int n = g_hook_count.load(std::memory_order_relaxed);
+    if (n >= kMaxFfxHooks) return false;
+    // Before first hook: check every present; after first hook: check every 60 presents for late-loaded OptiScaler FSR4 DLL!
+    if (n > 0 && (g_poll_ticks.fetch_add(1u, std::memory_order_relaxed) % 60u) != 0u) return false;
+    return true;
+#else
+    return false;
+#endif
+}
 
 void init()
 {
@@ -277,42 +319,75 @@ void init()
 void try_install()
 {
 #if defined(MGPU_ALT_HOOKS)
-    if (!pending()) return;
+    if (!g_want.load(std::memory_order_relaxed)) return;
+    if (g_hook_count.load(std::memory_order_relaxed) >= kMaxFfxHooks) return;
     if (g_busy.exchange(true, std::memory_order_acquire)) return;
     struct unbusy { ~unbusy() { g_busy.store(false, std::memory_order_release); } } ub;
-    static const wchar_t *names[4] = { L"amd_fidelityfx_dx12.dll", L"amd_fidelityfx_loader_dx12.dll",
-                                       L"amd_fidelityfx_upscaler_dx12.dll", L"ffx_api.dll" };
-    HMODULE api = nullptr; const wchar_t *which = L"";
-    for (int k = 0; k < 4 && api == nullptr; ++k) { api = GetModuleHandleW(names[k]); which = names[k]; }
-    if (api == nullptr)
+
+    // v0.8.0: Multi-DLL FidelityFX hook! OptiScaler loads amd_fidelityfx_upscaler_dx12.dll separately
+    // from the game's amd_fidelityfx_loader_dx12.dll — hook ALL loaded non-bridge FFX DLLs so FlowGen
+    // receives exact 3D engine motion vectors & depth even under OptiScaler FSR 4!
+    static const wchar_t *names[kMaxFfxHooks] = {
+        L"amd_fidelityfx_upscaler_dx12.dll",
+        L"amd_fidelityfx_dx12.dll",
+        L"amd_fidelityfx_loader_dx12.dll",
+        L"ffx_api.dll"
+    };
+    bool found_any = false;
+    for (int k = 0; k < kMaxFfxHooks; ++k)
     {
-        if (g_tries.fetch_add(1, std::memory_order_relaxed) == 0)
-            mgpu::diag::info("[MGPU][R381] no FidelityFX API DLL is loaded yet (amd_fidelityfx_dx12.dll, amd_fidelityfx_loader_dx12.dll, "
-                             "amd_fidelityfx_upscaler_dx12.dll, ffx_api.dll). Checked again on every present. Said once.");
-        return;
+        const int cur = g_hook_count.load(std::memory_order_relaxed);
+        if (cur >= kMaxFfxHooks) break;
+        HMODULE api = GetModuleHandleW(names[k]);
+        if (api == nullptr) continue;
+        if (is_bridge_own_ffx(api)) continue;
+        found_any = true;
+        bool already = false;
+        for (int j = 0; j < cur; ++j) { if (g_slots[j].mod == api) { already = true; break; } }
+        if (already) continue;
+
+        void *e_dispatch = reinterpret_cast<void *>(GetProcAddress(api, "ffxDispatch"));
+        void *e_create = reinterpret_cast<void *>(GetProcAddress(api, "ffxCreateContext"));
+        if (e_dispatch == nullptr) continue;
+        auto hd = safetyhook::InlineHook::create(e_dispatch, reinterpret_cast<void *>(kDispatchDetours[cur]), safetyhook::InlineHook::StartDisabled);
+        if (!hd) continue;
+        g_slots[cur].mod = api;
+        g_slots[cur].name = names[k];
+        g_slots[cur].h_dispatch = std::move(*hd);
+        g_slots[cur].t_dispatch = g_slots[cur].h_dispatch.original<pf_dispatch>();
+        bool ok_c = false;
+        if (e_create != nullptr)
+        {
+            auto hc = safetyhook::InlineHook::create(e_create, reinterpret_cast<void *>(kCreateDetours[cur]), safetyhook::InlineHook::StartDisabled);
+            if (hc)
+            {
+                g_slots[cur].h_create = std::move(*hc);
+                g_slots[cur].t_create = g_slots[cur].h_create.original<pf_create>();
+                ok_c = g_slots[cur].h_create.enable().has_value();
+            }
+        }
+        if (!g_slots[cur].h_dispatch.enable().has_value())
+        {
+            g_slots[cur].h_create.reset();
+            g_slots[cur].h_dispatch.reset();
+            g_slots[cur].mod = nullptr;
+            continue;
+        }
+        g_expect_captures = mgpu::calibrator::scene_captures();
+        g_hook_count.store(cur + 1, std::memory_order_release);
+        g_live.store(true, std::memory_order_release);
+        char l[520];
+        snprintf(l, sizeof l, "[MGPU][R381] HOOK LIVE [%d] on %ls %p: ffxDispatch=YES ffxCreateContext=%s. "
+                 "Captures game/OptiScaler FSR 4 depth, engine MVs, scale, jitter & render size (own image %p-%p passes through).",
+                 cur + 1, names[k], (void *)api, ok_c ? "YES" : "no",
+                 (void *)g_self_lo, (void *)g_self_hi);
+        mgpu::diag::info(l);
     }
-    void *e_dispatch = reinterpret_cast<void *>(GetProcAddress(api, "ffxDispatch"));
-    void *e_create = reinterpret_cast<void *>(GetProcAddress(api, "ffxCreateContext"));
-    if (e_dispatch == nullptr) { refuse("the DLL exports no ffxDispatch"); return; }
-    auto hd = safetyhook::InlineHook::create(e_dispatch, reinterpret_cast<void *>(&det_dispatch), safetyhook::InlineHook::StartDisabled);
-    if (!hd) { refuse("SafetyHook could not build a trampoline for ffxDispatch"); return; }
-    g_h_dispatch = std::move(*hd);
-    g_t_dispatch = g_h_dispatch.original<pf_dispatch>();
-    if (e_create != nullptr)
+    if (!found_any && g_hook_count.load(std::memory_order_relaxed) == 0 && g_tries.fetch_add(1, std::memory_order_relaxed) == 0)
     {
-        auto hc = safetyhook::InlineHook::create(e_create, reinterpret_cast<void *>(&det_create), safetyhook::InlineHook::StartDisabled);
-        if (hc) { g_h_create = std::move(*hc); g_t_create = g_h_create.original<pf_create>(); }
+        mgpu::diag::info("[MGPU][R381] no FidelityFX API DLL is loaded yet (amd_fidelityfx_upscaler_dx12.dll, amd_fidelityfx_dx12.dll, "
+                         "amd_fidelityfx_loader_dx12.dll, ffx_api.dll). Checked again on every present. Said once.");
     }
-    g_expect_captures = mgpu::calibrator::scene_captures();
-    const bool ok_c = g_h_create ? g_h_create.enable().has_value() : false;
-    if (!g_h_dispatch.enable().has_value()) { refuse("ffxDispatch's entry could not be patched"); return; }
-    g_live.store(true, std::memory_order_release);
-    char l[520];
-    snprintf(l, sizeof l, "[MGPU][R381] HOOK LIVE on %ls %p: ffxDispatch=YES ffxCreateContext=%s. The game's FSR upscale call now "
-             "states its depth, vectors, scale, jitter and render size to the bridge; the bridge's own FidelityFX calls "
-             "(image %p-%p) pass straight through. Method: N01950.", which, (void *)api, ok_c ? "YES" : "no",
-             (void *)g_self_lo, (void *)g_self_hi);
-    mgpu::diag::info(l);
 #endif
 }
 
@@ -321,11 +396,17 @@ void uninstall()
 #if defined(MGPU_ALT_HOOKS)
     if (!g_live.exchange(false, std::memory_order_acq_rel)) return;
     g_want.store(false, std::memory_order_release);
-    g_h_create.reset(); g_h_dispatch.reset();
+    const int n = g_hook_count.exchange(0, std::memory_order_acq_rel);
+    for (int i = 0; i < n && i < kMaxFfxHooks; ++i)
+    {
+        g_slots[i].h_create.reset();
+        g_slots[i].h_dispatch.reset();
+        g_slots[i].mod = nullptr;
+    }
     char l[420];
-    snprintf(l, sizeof l, "[MGPU][R381] hook removed. Totals: game dispatches %llu, of them FSR upscale %llu | published %llu | "
+    snprintf(l, sizeof l, "[MGPU][R381] hook removed (%d DLLs). Totals: game dispatches %llu, of them FSR upscale %llu | published %llu | "
              "left to DLSS %llu | state not mapped %llu | read faults %llu | the bridge's own calls %llu.",
-             g_n_dispatch.load(std::memory_order_relaxed), g_n_upscale.load(std::memory_order_relaxed),
+             n, g_n_dispatch.load(std::memory_order_relaxed), g_n_upscale.load(std::memory_order_relaxed),
              g_n_published.load(std::memory_order_relaxed), g_n_yield.load(std::memory_order_relaxed),
              g_n_state.load(std::memory_order_relaxed), g_n_fault.load(std::memory_order_relaxed), g_n_own.load(std::memory_order_relaxed));
     mgpu::diag::info(l);

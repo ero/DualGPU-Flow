@@ -72,7 +72,12 @@ add_library(mgpu_bridge SHARED
     src/alt_ngx_hook.cpp          # R377: N01950's inline NGX hook as an alternative route (NgxHook; off by default). A stub unless SafetyHook was fetched (below)
     src/alt_ffx_hook.cpp          # R381: N01950's FidelityFX hook as the FSR contract route (FfxHook; off by default). A stub unless SafetyHook was fetched
     src/sl_camera.cpp             # R379: the game's camera block for frame generation, from slSetConstants (FGCamera; off by default)
-    src/fg_fsr.cpp                # R380: AMD FSR frame generation as the generator (FrameGen=3); the DLL is the game's own
+    src/fg_fsr.cpp                # R380: MGPU NeuralWarp v0.9.0 + Legacy AMD FSR frame generation (FrameGen=3)
+    src/fg_neural_dp4a.cpp        # v0.9.0 Phase 3: Native Pascal INT8 DP4a Disocclusion & Edge Refiner (SM 6.4 dot4add_i8packed)
+    src/fg_statfusion_v3.cpp      # v3.0: StatFusion-DP4a v3.0 True Split-Network + Coarse-to-Fine + Adaptive 3x3 (SM 6.4)
+    src/fg_rife_v425.cpp          # v1.2.0: Native Pascal SM 6.4 DP4a RIFE v4.25-lite (Split-Network, 2x-6x, DEFAULT)
+    src/fg_xess3.cpp              # v1.3.0: Intel XeSS-FG 3.0.2 (Engine 3, 2x Proxy SwapChain + XeLL 1.3.2)
+    src/dataset_rec.cpp           # v0.9.5: Zero-Stall Async Quadruplet Dataset Recorder (MGPU Neural Studio Companion)
     src/fg_forward.cpp            # R396: the forward warp as the generator (FrameGen=5): the newest neural frame pushed along the next game frame's vectors
     src/fg_ahead.cpp              # R399: FGAhead - the list of the generator call for the picked game frame (FrameGen=3 / 4)
     src/lat_split.cpp             # R402: LatSplit=1 - read-only split of the time from the game's record to the bridge's consume
@@ -118,10 +123,14 @@ add_library(mgpu_bridge SHARED
     src/feature_diag.cpp          # R300f1: scene-feature silence detector (FeatureDiag)
     src/producer_diag.cpp         # R300g1-R300g6: producer (GPU 0) cost bookkeeping (ProducerDiag)
     src/producer_gpu_timers.cpp   # R300h: GPU 0 timestamps (Gpu0Timers)
+    src/telemetry_warp.cpp        # GTX 1060 Stage 3 Late Frame Warp (Raw Input) + Telemetry CSV & VRAM watchdog
+    src/xess_gpu1.cpp             # GTX 1060 Stage 2 Intel XeSS 2.0 DP4a Super Resolution
+    src/menu_mouse.cpp            # Exact 1440p->1080p menu mouse coordinate remapper for Gpu1Upscale=1
 )
 
 target_include_directories(mgpu_bridge PRIVATE
     "ext/reshade/include"
+    "ext/xess/inc"
 )
 
 # ---------------------------------------------------------------------------
@@ -256,7 +265,7 @@ if(_mgpu_sh_ok)
     target_include_directories(mgpu_bridge PRIVATE "${_mgpu_sh_inc}" "${_mgpu_sh_zinc}")
     target_compile_definitions(mgpu_bridge PRIVATE MGPU_ALT_HOOKS=1 ZYDIS_STATIC_BUILD)
     if (MSVC)
-        set_source_files_properties("${_mgpu_sh_safetyhook_cpp}" src/alt_ngx_hook.cpp src/alt_ffx_hook.cpp
+        set_source_files_properties("${_mgpu_sh_safetyhook_cpp}" src/alt_ngx_hook.cpp src/alt_ffx_hook.cpp src/menu_mouse.cpp
             PROPERTIES COMPILE_OPTIONS "/std:c++latest")
     endif()
     message(STATUS "MGPU: alternative NGX route ENABLED - SafetyHook ${MGPU_SAFETYHOOK_TAG} at ${_mgpu_sh_inc} (the pinned official release; R389)")
@@ -316,6 +325,20 @@ target_link_libraries(mgpu_bridge PRIVATE
 # P0: warnings visible, not fatal. A compile error costs the same round
 # trip as a logic error and teaches less - keep the first-try bar low.
 target_compile_options(mgpu_bridge PRIVATE /W3)
+
+# DualGPU Flow v1.1.4: Isolated 1000 Hz RIDEV_INPUTSINK raw-mouse helper (zero game WM_INPUT hijack)
+add_executable(mgpu_rawmouse WIN32 src/mgpu_rawmouse.cpp)
+set_target_properties(mgpu_rawmouse PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}>"
+)
+target_compile_definitions(mgpu_rawmouse PRIVATE
+    WIN32_LEAN_AND_MEAN
+    NOMINMAX
+    UNICODE
+    _UNICODE
+)
+target_link_libraries(mgpu_rawmouse PRIVATE user32 shell32 kernel32)
+target_compile_options(mgpu_rawmouse PRIVATE /W3)
 # R330 (F7): panel_simple.cpp carries UTF-8 text, so it is read AND emitted as UTF-8 (ImGui expects
 # UTF-8). Only that file: every other source compiles exactly as before.
 if (MSVC)

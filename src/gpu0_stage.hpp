@@ -60,6 +60,9 @@ bool arm(ID3D12Device *gdev, ID3D12CommandQueue *gq, ID3D12Resource *gxfer,
 // One relaxed load.
 bool active();
 
+// v0.7.10: Smoothed hardware GPU 0 copy-queue DMA time in ms (0.0 if timestamps unavailable).
+double last_dma_ms();
+
 // Where the game's list writes this frame's slot: the staging ring when up, gxfer
 // otherwise. Same layout either way.
 ID3D12Resource *dst(ID3D12Resource *gxfer);

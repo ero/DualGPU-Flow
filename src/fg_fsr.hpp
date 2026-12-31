@@ -44,10 +44,32 @@ struct info
 // Bridge thread, first frame after the arm. False = the generator cannot start; `why` says it.
 bool create(const info &i, char *why, size_t why_n);
 // One pair: every in-between frame into outs[0 .. n-1] (each resting UNORDERED_ACCESS). `real`, `mvec`, `depth`
-// rest NON_PIXEL_SHADER_RESOURCE. Returns the FidelityFX return code: 0 = ok.
+// rest NON_PIXEL_SHADER_RESOURCE. Returns 0 = ok.
 unsigned evaluate(ID3D12GraphicsCommandList *cl, ID3D12Resource *real, ID3D12Resource *mvec, ID3D12Resource *depth,
-                  ID3D12Resource *const *outs, unsigned n, float mv_el, bool reset, const mgpu::slcam::camera *cam);
+                  ID3D12Resource *const *outs, unsigned n, float mv_el, bool reset, const mgpu::slcam::camera *cam,
+                  unsigned long long prev_frame_id = 0ull, unsigned long long curr_frame_id = 0ull,
+                  unsigned set_slot = 0u, ID3D12Resource **out_hud = nullptr, ID3D12Resource **out_bg = nullptr);
 void set_scale(float x, float y);   // R397: the vector scale for the next evaluate
+float hud_guard();                  // Temporal static-HUD anti-flicker guard strength (0.0 = off, 1.0 = default, up to 1.5)
+void  set_hud_guard(float s);
+// v1.3.0: FrameGen engine selector:
+//   0 = MGPU NeuralWarp / StatFusion-DP4a v3.0 (3D MVs + Depth + Softmax Splat + Split-DP4a)
+//   1 = AMD FSR 3.1.6 (Legacy)
+//   2 = RIFE v4.25-lite SM 6.4 DP4a (DEFAULT, zero game MV/Depth required, 2x-6x)
+//   3 = Intel XeSS-FG 3.0.2 (2x Proxy SwapChain + XeLL 1.3.2, requires MV/Depth)
+int   engine_mode();
+void  set_engine_mode(int mode);
+bool  fsr_available();
+// v0.8.0: Persistent temporal static-HUD mask (R16_FLOAT, quarter-res, rests PSR|NPSR) for FrameWarp HUD Protection!
+ID3D12Resource *hud_mask_tex();
+// v0.9.0 (Phase 1+2 SOTA): Reflex-2 Temporal Background Disocclusion Cache (RGBA16F, full-res, rests PSR|NPSR)
+ID3D12Resource *bg_cache_tex();
+// Live A/B toggles for Num 0 SOTA diagnostics:
+bool engine_mv_auto();      void set_engine_mv_auto(bool on);
+bool engine_mv_locked();
+bool softmax_splat();       void set_softmax_splat(bool on);
+bool temporal_cache();      void set_temporal_cache(bool on);
+bool extrap_mode();         void set_extrap_mode(bool on);
 void release();
 }   // namespace fgfsr
 }   // namespace mgpu

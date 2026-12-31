@@ -1,0 +1,60 @@
+{
+  "device": "cuda",
+  "params_total": 289844,
+  "params_encoder": 121312,
+  "params_decoder": 168532,
+  "baselines": {
+    "v093": {
+      "n_frames": 80,
+      "full_psnr": 29.565982939761067,
+      "full_ssim": 0.8308384023606777,
+      "disocc_psnr": 25.747312455941444,
+      "gp_full_psnr": 25.08484044508421,
+      "gp_disocc_psnr": 21.815363846748305,
+      "vgg_dist": 0.46966380178928374,
+      "edge_l1": 0.006721901611308567,
+      "temp_flicker": 0.03076671060019483
+    },
+    "v2_1_int8": {
+      "n_frames": 80,
+      "full_psnr": 30.751385340164166,
+      "full_ssim": 0.8543159514665604,
+      "disocc_psnr": 27.458477961065967,
+      "gp_full_psnr": 26.388278261937764,
+      "gp_disocc_psnr": 23.80644798551458,
+      "vgg_dist": 0.4225668260827661,
+      "edge_l1": 0.005707416255609133,
+      "temp_flicker": 0.02635311137419194
+    }
+  },
+  "statfusion_v3_fp32": {
+    "n_frames": 80,
+    "full_psnr": 30.714322033341848,
+    "full_ssim": 0.8580755703151226,
+    "disocc_psnr": 27.37513483105975,
+    "gp_full_psnr": 26.471086663063044,
+    "gp_disocc_psnr": 23.788060398231853,
+    "vgg_dist": 0.41871237605810163,
+    "edge_l1": 0.005454289390763733,
+    "temp_flicker": 0.02607638912741095
+  },
+  "statfusion_v3_int8_qat": {
+    "n_frames": 80,
+    "full_psnr": 30.734719410355297,
+    "full_ssim": 0.8584751509130001,
+    "disocc_psnr": 27.381587885726326,
+    "gp_full_psnr": 26.452045954216356,
+    "gp_disocc_psnr": 23.768802347270896,
+    "vgg_dist": 0.41647214964032175,
+    "edge_l1": 0.005435403915180359,
+    "temp_flicker": 0.02606869498655821
+  },
+  "export": {
+    "bytes": 298260,
+    "enc_qat_layers": 9,
+    "dec_qat_layers": 9,
+    "int8_weights": 288192,
+    "fp32_weights": 924
+  },
+  "visuals_dir": "outputs/visuals"
+}

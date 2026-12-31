@@ -241,11 +241,27 @@ void try_install()
     struct unbusy { ~unbusy() { g_busy.store(false, std::memory_order_release); } } ub;
 
     HMODULE core = GetModuleHandleW(L"_nvngx.dll");
+    const wchar_t *mod_name = L"_nvngx.dll";
+    if (core == nullptr)
+    {
+        // v0.8.1: Also support OptiScaler's nvngx.dll proxy so Cyberpunk & all OptiScaler FSR 4 games
+        // deliver real 3D engine motion vectors & depth to MGPU Bridge FlowGen!
+        HMODULE alt = GetModuleHandleW(L"nvngx.dll");
+        if (alt != nullptr)
+        {
+            wchar_t p[MAX_PATH] = {};
+            if (GetModuleFileNameW(alt, p, MAX_PATH) > 0)
+            {
+                for (wchar_t *q = p; *q; ++q) { if (*q >= L'A' && *q <= L'Z') *q = (wchar_t)(*q - L'A' + L'a'); }
+                if (wcsstr(p, L"\\mgpu\\") == nullptr) { core = alt; mod_name = L"nvngx.dll"; }
+            }
+        }
+    }
     if (core == nullptr)
     {
         if (g_tries.fetch_add(1, std::memory_order_relaxed) == 0)
-            mgpu::diag::info("[MGPU][R377] _nvngx.dll is not loaded yet - it loads with the game's DLSS. Checked again "
-                             "on every present until it is there. Said once.");
+            mgpu::diag::info("[MGPU][R377] _nvngx.dll / nvngx.dll is not loaded yet - it loads with the game's DLSS/OptiScaler. "
+                             "Checked again on every present until it is there. Said once.");
         return;
     }
     void *e_create = reinterpret_cast<void *>(GetProcAddress(core, "NVSDK_NGX_D3D12_CreateFeature"));
@@ -284,11 +300,11 @@ void try_install()
     g_live.store(true, std::memory_order_release);
     char l[620];
     snprintf(l, sizeof l,
-             "[MGPU][R377] HOOK LIVE on _nvngx.dll %p: CreateFeature=%s EvaluateFeature=YES ReleaseFeature=%s. The game's "
+             "[MGPU][R377] HOOK LIVE on %ls %p: CreateFeature=%s EvaluateFeature=YES ReleaseFeature=%s. The game's "
              "NGX calls now reach the calibrator's own hook functions through these entries; the bridge's own calls "
              "(image %p-%p) go straight to the real functions. No import slot and no data word of any module was "
              "written. Method: N01950.",
-             (void *)core, ok_c ? "YES" : "no", ok_r ? "YES" : "no", (void *)g_self_lo, (void *)g_self_hi);
+             mod_name, (void *)core, ok_c ? "YES" : "no", ok_r ? "YES" : "no", (void *)g_self_lo, (void *)g_self_hi);
     mgpu::diag::info(l);
 #endif
 }

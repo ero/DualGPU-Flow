@@ -1,5 +1,37 @@
 # Acknowledgements, AI use, and disclaimer
 
+## DualGPU Flow Fork & Extensions
+
+**DualGPU Flow** (`ero/DualGPU-Flow`) is an open-source derivative fork built on
+top of **[maohgad-web/Neural-coprocessor `v0.7.0`](https://github.com/maohgad-web/Neural-coprocessor/releases/tag/0.7.0)**
+by **Marcelo Guibout** (MIT License). All original architecture, instrumentation
+discipline, and license notices from upstream are preserved below and in
+`LICENSE` / `THIRD_PARTY.md`.
+
+Additional upstream authors, SDKs, and research that made the DualGPU Flow
+FrameGen, FrameWarp, and companion ecosystem work possible:
+
+- **[Marcelo Guibout — maohgad-web/Neural-coprocessor (`0.7.0`, MIT)](https://github.com/maohgad-web/Neural-coprocessor/releases/tag/0.7.0)** — the dual-GPU ReShade D3D12 cross-adapter bridge foundation.
+- **[Zhewei Huang (`hzwer`) & Megvii Research — Practical-RIFE (`v4.25`, MIT)](https://github.com/hzwer/Practical-RIFE)** — optical-flow model converted to SmoothQuant INT8 DP4a for Pascal SM 6.4 (`tools/convert_rife_v425_dp4a.py`).
+- **[Intel Corporation — intel/xess (`v3.0.2`)](https://github.com/intel/xess/releases/tag/v3.0.2)** — XeSS-SR 3.0.2, XeSS-FG 3.0.2, and XeLL 1.3.2 SDKs (dynamically loaded from user-supplied DLLs; not redistributed here).
+- **[Intel Corporation — GameTechDev/PresentMon (`v2.6.0`, MIT)](https://github.com/GameTechDev/PresentMon/releases/tag/v2.6.0)** — frame-pacing and latency capture utility.
+- **[3zwr1 — AMD-NR / OptiScaler (`v0.3.5.8-Final`, GPL-3.0)](https://github.com/3zwr1/AMD-NR---OptiScaler/releases/tag/v0.3.5.8-Final)** and **[optiscaler/OptiScaler](https://github.com/optiscaler/OptiScaler)** — optional separate GPU 0 upscaling/NR stack (no GPL code included in this MIT repository).
+- **[Umut Can Çil (`versodv`) — NoExcuse-FG (`v1.7.3`)](https://github.com/versodv/NoExcuse-FG/releases/tag/v1.7.3)** — optional separate GPU 0 RDNA ML frame generation companion.
+- **Academic prior art:**
+  - Niklaus & Liu, *Softmax Splatting for Video Frame Interpolation*, CVPR 2020.
+  - Huang et al., *Real-Time Intermediate Flow Estimation for Video Frame Interpolation (RIFE)*, ECCV 2022.
+  - Xiao et al., *SmoothQuant: Accurate and Efficient Post-Training Quantization for Large Language Models*, ICML 2023 (per-channel activation/weight scaling applied to INT8 DP4a optical flow).
+
+**AI-assisted development note (DualGPU Flow fork):** In the same spirit of
+transparency as upstream below, the DualGPU Flow extensions (`StatFusion-DP4a`,
+`RIFE v4.25-lite DP4a`, `XeSS-FG 3.0.2` offload, Smooth 3D FrameWarp,
+`MGPU Neural Studio`, and documentation) were developed iteratively by a human
+tester/designer working with AI coding assistance and validated directly on
+live dual-GPU hardware (`AMD Radeon 780M iGPU + NVIDIA GeForce GTX 1060 6GB USB4 eGPU`).
+Please verify claims against the published source and benchmark reports.
+
+---
+
 ## How this was built
 
 This project was developed by one person working with two AI systems, across

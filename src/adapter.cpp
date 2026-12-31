@@ -389,6 +389,34 @@ namespace
 
         // [rule 3] the software filter, plus exclusion of the game's own
         // adapter (a LUID match, never an index match).
+        // v0.7.6: Also detect duplicate/virtual LUID instances of the game's own GPU
+        // (e.g. AMD 780M exposing 3 LUIDs when OptiScaler Dxgi=true spoofs all 0x1002
+        // adapters to RTX 5090 0x10DE:0x2B85). When a genuinely distinct NVIDIA GPU
+        // (e.g. GTX 1060 0x10DE:0x1C03) is present, exclude ghost duplicates of the
+        // game adapter so T2 uniquely selects the real offload eGPU!
+        size_t game_idx = static_cast<size_t>(-1);
+        for (size_t i = 0; i < S.table.size(); ++i)
+        {
+            if (luid_eq(S.table[i].luid, game)) { game_idx = i; break; }
+        }
+        bool have_distinct_nv = false;
+        if (game_idx != static_cast<size_t>(-1))
+        {
+            for (size_t i = 0; i < S.table.size(); ++i)
+            {
+                const bool sw = (S.table[i].flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 ||
+                                S.table[i].vendor_id == 0x1414;
+                if (sw || luid_eq(S.table[i].luid, game)) continue;
+                if (S.table[i].vendor_id == 0x10DE &&
+                    (S.table[i].device_id != S.table[game_idx].device_id ||
+                     S.table[i].dedicated_vram != S.table[game_idx].dedicated_vram))
+                {
+                    have_distinct_nv = true;
+                    break;
+                }
+            }
+        }
+
         std::vector<size_t> hw;     // hardware adapters
         std::vector<size_t> cand;   // of those, luid != the game LUID
         std::vector<choice_input> policy;
@@ -404,13 +432,20 @@ namespace
                 (S.table[i].flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 ||
                 S.table[i].vendor_id == 0x1414;
 
+            const bool is_game_dup =
+                have_distinct_nv && !is_software && !luid_eq(S.table[i].luid, game) &&
+                game_idx != static_cast<size_t>(-1) &&
+                S.table[i].vendor_id == S.table[game_idx].vendor_id &&
+                S.table[i].device_id == S.table[game_idx].device_id &&
+                S.table[i].dedicated_vram == S.table[game_idx].dedicated_vram;
+
             // R131. The neural stage is DLSS Neural Rendering and it needs an
             // NVIDIA adapter. 0x10DE is NVIDIA. Anything else is real
             // hardware that could never have run the stage, so it is
             // enumerated, logged, and never a candidate - the same contract
             // `software` has had since rule 3, with its own line because
             // calling an AMD iGPU "software" in a log would be a lie.
-            const bool neural_capable = (S.table[i].vendor_id == 0x10DE);
+            const bool neural_capable = (S.table[i].vendor_id == 0x10DE) && !is_game_dup;
 
             policy.push_back({S.table[i].luid, is_software, S.table[i].outputs,
                               neural_capable});
@@ -424,6 +459,16 @@ namespace
                 continue;
             }
             hw.push_back(i);
+            if (is_game_dup)
+            {
+                snprintf(line, sizeof line,
+                         "[MGPU][T2] adapter[%zu] skipped as duplicate/spoofed instance of game GPU "
+                         "(vendor=0x%04X device=0x%04X vram=%lluMB) because a distinct NVIDIA offload GPU exists",
+                         i, (unsigned)S.table[i].vendor_id, (unsigned)S.table[i].device_id,
+                         (unsigned long long)(S.table[i].dedicated_vram / (1024ull * 1024ull)));
+                mgpu::diag::info(line);
+                continue;
+            }
             if (!neural_capable)
             {
                 snprintf(line, sizeof line,

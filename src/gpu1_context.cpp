@@ -24,6 +24,7 @@
                       // MakeWindowAssociation) and DXGI_SWAP_CHAIN_DESC1.
                       // Cumulative include: also brings in dxgi1_2/
                       // dxgi1_3/dxgi.h.
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>   // atoll, malloc/free - used throughout; made explicit for P5.0
 #include <cstring>
@@ -33,6 +34,11 @@
 #include <mutex>
 #include <atomic>
 #include <thread>   // R409: std::this_thread::yield in the teardown gate
+#include "telemetry_warp.hpp"
+#include "dataset_rec.hpp"
+#include "xess_gpu1.hpp"
+#include "fg_rife_v425.hpp"
+#include "fg_xess3.hpp"
 #include <vector>   // R258: the calibration profiles    // R78: one counter, written from the game's render thread
                      // without this file's mutex - it counts the times that
                      // mutex was NOT taken, so it cannot be guarded by it.
@@ -65,6 +71,8 @@
 #include "gpu0_stage.hpp" // R333: StageCopy, GPU 0 async staging (Dave's OPT5 design). Off unless StageCopy=1
 #include "lat_split.hpp"   // R402: LatSplit=1, read-only
 #include "fg_gpu1.hpp"    // R341: DLSS Frame Generation on the neural card (Dave's DLSSG1 design). Off unless FrameGen=4
+#include "fg_fsr.hpp"     // v0.8.0: Persistent HUD mask texture for FrameWarp HUD Protection
+#include "fg_statfusion_v3.hpp" // v3.3: Pascal DP4a mutual-exclusion guard against concurrent XeSS 2.0 DP4a
 #include "fg_instr.hpp"   // R371: read-only frame-generation instruments. Off unless FGInstr=1 and FrameGen=4
 #include "alt_ngx_hook.hpp"   // R382: is N01950's contract path in use (NgxHook / FfxHook)
 #include "alt_ffx_hook.hpp"
@@ -209,6 +217,26 @@ namespace
         DXGI_FORMAT chain_fmt = DXGI_FORMAT_UNKNOWN;
         bool borderless = false;
         bool sized_to_source = false;   // one resize per stream, not per frame
+        // Catmull-Rom 16-tap Bicubic Blit resources (Gpu1Upscale=1)
+        ID3D12RootSignature *blit_rs = nullptr;
+        ID3D12PipelineState *blit_pso = nullptr;
+        DXGI_FORMAT blit_pso_fmt = DXGI_FORMAT_UNKNOWN;
+        ID3D12DescriptorHeap *blit_srv_heap = nullptr;
+        bool blit_init_failed = false;
+        // v0.9.9 (Reflex 2): 4-frame Camera-Yaw Temporal Border History Ring on GPU 1 (~32 MB VRAM @ 1080p!)
+        static constexpr unsigned WARP_HIST_N = 4u;
+        ID3D12Resource *warp_hist[WARP_HIST_N] = {};
+        UINT            warp_hist_w = 0u, warp_hist_h = 0u;
+        DXGI_FORMAT     warp_hist_fmt = DXGI_FORMAT_UNKNOWN;
+        float           warp_hist_u[WARP_HIST_N] = {};
+        float           warp_hist_v[WARP_HIST_N] = {};
+        LARGE_INTEGER   warp_hist_qpc[WARP_HIST_N] = {};
+        bool            warp_hist_valid[WARP_HIST_N] = {};
+        unsigned        warp_hist_wr = 0u;
+        uint64_t        warp_hist_last_fid = 0ull;
+        float           warp_hist_last_u = 0.0f, warp_hist_last_v = 0.0f;
+        uint64_t        warp_hist_captures = 0ull;
+        bool            warp_hist_logged = false;
     };
 
     state &st()
@@ -604,6 +632,75 @@ void tap_copy_scope(bool on) { t_tap_copy_scope = on; }
 static std::atomic<unsigned> g_r312_w{0}, g_r312_h{0}, g_r312_fmt{0};
 static std::atomic<bool> g_r312_set{false};
 int depth_transport() { return ini_read_depth_transport(); }
+bool gpu1_upscale_mode()
+{
+    static const bool on = ini_read_flag("Gpu1Upscale");
+    return on;
+}
+static std::atomic<int> g_bridge_out_active{-1};
+bool bridge_auto_start()
+{
+    static const bool auto_on = ini_read_flag("BridgeAutoStart");
+    return auto_on;
+}
+bool bridge_output_active()
+{
+    int v = g_bridge_out_active.load(std::memory_order_acquire);
+    if (v < 0)
+    {
+        const bool def_on = bridge_auto_start();
+        int exp = -1;
+        g_bridge_out_active.compare_exchange_strong(exp, def_on ? 1 : 0, std::memory_order_acq_rel);
+        v = g_bridge_out_active.load(std::memory_order_acquire);
+    }
+    return v != 0;
+}
+void set_bridge_output_active(bool on)
+{
+    const bool prev = bridge_output_active();
+    g_bridge_out_active.store(on ? 1 : 0, std::memory_order_release);
+    if (prev != on)
+    {
+        mgpu::diag::info(on
+            ? "[MGPU][HOTKEY] Fullscreen Bridge & Upscale (,) -> ON (auto-focus + GPU 1 active)."
+            : "[MGPU][HOTKEY] Fullscreen Bridge & Upscale (,) -> OFF (Standby — native GPU 0 view).");
+    }
+}
+bool toggle_bridge_output()
+{
+    const bool nxt = !bridge_output_active();
+    set_bridge_output_active(nxt);
+    return nxt;
+}
+namespace
+{
+    std::mutex g_meta_mtx;
+    unsigned long long g_meta_gen = 0ull;
+    ID3D12Resource *g_meta_depth = nullptr;
+    unsigned g_meta_depth_fmt = 0u;
+    ID3D12Resource *g_meta_mvec = nullptr;
+    unsigned g_meta_mvec_fmt = 0u;
+    void meta_publish(ID3D12Resource *d, unsigned df, ID3D12Resource *m, unsigned mf)
+    {
+        std::lock_guard<std::mutex> lk(g_meta_mtx);
+        g_meta_depth = d;
+        g_meta_depth_fmt = df;
+        g_meta_mvec = m;
+        g_meta_mvec_fmt = mf;
+        ++g_meta_gen;
+    }
+}
+bool gpu1_meta_get(unsigned long long &gen, void *&depth_res, unsigned &depth_fmt,
+                   void *&mvec_res, unsigned &mvec_fmt)
+{
+    std::lock_guard<std::mutex> lk(g_meta_mtx);
+    gen = g_meta_gen;
+    depth_res = g_meta_depth;
+    depth_fmt = g_meta_depth_fmt;
+    mvec_res = g_meta_mvec;
+    mvec_fmt = g_meta_mvec_fmt;
+    return (depth_res != nullptr || mvec_res != nullptr);
+}
 // R315 (MVecBarrierSource=1). dllmain hands the probe's key and fire count over each game frame
 // (this file does not include the probe's header - the acquisition layer stays independent).
 static std::atomic<int> g_r315_on{0};
@@ -933,6 +1030,115 @@ void *dcomp_game_hwnd()
     return (void *)g_game_hwnd;
 }
 
+static void ensure_pmv2_dpi_thread()
+{
+    using pfn_set_dpi = HANDLE(WINAPI *)(HANDLE);
+    static pfn_set_dpi fn = reinterpret_cast<pfn_set_dpi>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetThreadDpiAwarenessContext"));
+    if (fn != nullptr)
+        (void)fn(reinterpret_cast<HANDLE>(static_cast<INT_PTR>(-4)));   // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+}
+
+static std::atomic<bool> g_fmt_mismatch_hide{false};
+
+bool format_mismatch_paused()
+{
+    return g_fmt_mismatch_hide.load(std::memory_order_acquire);
+}
+
+void dcomp_recommit_after_colorspace(void *sc)
+{
+    if (g_dcomp_device == nullptr || g_dcomp_visual == nullptr || sc == nullptr)
+        return;
+    IDCompositionDevice *dc = (IDCompositionDevice *)g_dcomp_device;
+    IDCompositionVisual *vis = (IDCompositionVisual *)g_dcomp_visual;
+    (void)vis->SetContent(static_cast<IUnknown *>(sc));
+    (void)dc->Commit();
+}
+
+void sync_overlay_monitor_fit(HWND hwnd, bool force_reposition)
+{
+    if (hwnd == nullptr || !gpu1_upscale_mode() || dcomp_overlay_mode() || !bridge_output_active()) return;
+    auto &S = st();
+    UINT cw = 0, ch = 0;
+    bool borderless = false;
+    {
+        std::lock_guard<std::mutex> lk(S.cs);
+        cw = S.chain_w; ch = S.chain_h; borderless = S.borderless;
+    }
+    if (!borderless || cw == 0u || ch == 0u) return;
+
+    ensure_pmv2_dpi_thread();
+    HWND ref_hwnd = (g_game_hwnd != nullptr && IsWindow(g_game_hwnd) != FALSE) ? g_game_hwnd : hwnd;
+    HMONITOR mh = MonitorFromWindow(ref_hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{}; mi.cbSize = sizeof(mi);
+    if (mh == nullptr || GetMonitorInfoW(mh, &mi) == FALSE) return;
+
+    const int mon_x = (int)mi.rcMonitor.left;
+    const int mon_y = (int)mi.rcMonitor.top;
+    const UINT mon_w = (UINT)(mi.rcMonitor.right - mi.rcMonitor.left);
+    const UINT mon_h = (UINT)(mi.rcMonitor.bottom - mi.rcMonitor.top);
+    if (mon_w < 320u || mon_h < 200u) return;
+
+    RECT wr{};
+    const bool rect_mismatch = (GetWindowRect(hwnd, &wr) == FALSE) ||
+                               (wr.left != mon_x || wr.top != mon_y ||
+                                (UINT)(wr.right - wr.left) != mon_w || (UINT)(wr.bottom - wr.top) != mon_h);
+    // v0.7.2: Also check Z-order! If the game switched to Windowed (e.g. Cyberpunk HDR10PQ toggle)
+    // and popped ABOVE bridge_hwnd, re-assert HWND_TOPMOST immediately so double-view NEVER occurs!
+    bool z_below_game = ((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0);
+    if (!z_below_game && g_game_hwnd != nullptr && IsWindow(g_game_hwnd) != FALSE)
+    {
+        HWND w = GetWindow(hwnd, GW_HWNDPREV);
+        for (int steps = 0; w != nullptr && steps < 32; ++steps, w = GetWindow(w, GW_HWNDPREV))
+        {
+            if (w == g_game_hwnd) { z_below_game = true; break; }
+        }
+    }
+    if (force_reposition || rect_mismatch || z_below_game)
+    {
+        UINT swp = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        if (force_reposition || rect_mismatch) swp |= SWP_FRAMECHANGED;
+        SetWindowPos(hwnd, HWND_TOPMOST, mon_x, mon_y, (int)mon_w, (int)mon_h, swp);
+    }
+
+    // Race-free DirectComposition scale transform if physical monitor resolution changed mid-session
+    // (e.g. Alt-Tab mode switch or streaming resolution change) so the image NEVER zooms in or crops!
+    static UINT s_last_mw = 0u, s_last_mh = 0u, s_last_cw = 0u, s_last_ch = 0u;
+    if (g_dcomp_device != nullptr && g_dcomp_visual != nullptr &&
+        (force_reposition || mon_w != s_last_mw || mon_h != s_last_mh || cw != s_last_cw || ch != s_last_ch))
+    {
+        s_last_mw = mon_w; s_last_mh = mon_h; s_last_cw = cw; s_last_ch = ch;
+        IDCompositionDevice *dc = (IDCompositionDevice *)g_dcomp_device;
+        IDCompositionVisual *vis = (IDCompositionVisual *)g_dcomp_visual;
+        if (mon_w == cw && mon_h == ch)
+        {
+            (void)vis->SetTransform((IDCompositionTransform *)nullptr);
+            (void)dc->Commit();
+        }
+        else
+        {
+            IDCompositionScaleTransform *xf = (IDCompositionScaleTransform *)g_dcomp_scale;
+            if (xf == nullptr && SUCCEEDED(dc->CreateScaleTransform(&xf)) && xf != nullptr)
+                g_dcomp_scale = xf;
+            if (xf != nullptr)
+            {
+                const float sx = (float)mon_w / (float)cw;
+                const float sy = (float)mon_h / (float)ch;
+                xf->SetCenterX(0.0f); xf->SetCenterY(0.0f);
+                xf->SetScaleX(sx);    xf->SetScaleY(sy);
+                (void)vis->SetTransform(xf);
+                (void)dc->Commit();
+                char m[260];
+                snprintf(m, sizeof m,
+                         "[MGPU][UPSCALE] monitor fit synced: chain %ux%u -> physical monitor %ux%u at (%d,%d) (scale %.3fx%.3f, zero crop/zoom)",
+                         cw, ch, mon_w, mon_h, mon_x, mon_y, (double)sx, (double)sy);
+                mgpu::diag::info(m);
+            }
+        }
+    }
+}
+
 
 // T5: the present chain (brief section 06). Bridge thread only.
 //
@@ -1075,12 +1281,22 @@ bool create_present_chain(HWND hwnd)
     {
         D3D12_COMMAND_QUEUE_DESC qd{};
         qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-        qd.Priority = 0;
+        qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
         qd.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
         qd.NodeMask = 0;
-        const HRESULT hr = dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue));
+        HRESULT hr = dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue));
         if (FAILED(hr))
-            return fail("CreateCommandQueue", hr);
+        {
+            qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+            hr = dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue));
+            if (FAILED(hr))
+                return fail("CreateCommandQueue", hr);
+            mgpu::diag::warn("[MGPU][REFLEX2] Present/FrameWarp queue PRIORITY_HIGH rejected -> fell back to NORMAL.");
+        }
+        else
+        {
+            mgpu::diag::info("[MGPU][REFLEX2] Present/FrameWarp queue priority = HIGH (preempts s.nq compute batches!).");
+        }
     }
 
     // 2. The swapchain, against the window.
@@ -1219,7 +1435,14 @@ bool create_present_chain(HWND hwnd)
             }
         }
 
-        bool want_dcomp = dcomp_overlay_mode() && g_game_hwnd != nullptr;
+        // v1.3.1: Intel XeSS-FG 3.0 strictly requires an HWND swapchain (returns -18 DXGI_INVALID_CALL on
+        // CreateSwapChainForComposition). When Gpu1Upscale=1 + DcompOverlay=0 and XeSS-FG DLLs are present
+        // (XeSSFGWrap!=0), use the bridge's own borderless topmost click-through HWND swapchain directly.
+        const bool xefg_hwnd_wrap = (!dcomp_overlay_mode() && gpu1_upscale_mode() && mgpu::fg_xess3::should_wrap_hwnd());
+        const bool upscale_dcomp = (!dcomp_overlay_mode() && gpu1_upscale_mode() && !xefg_hwnd_wrap);
+        bool want_dcomp = (dcomp_overlay_mode() && g_game_hwnd != nullptr) || upscale_dcomp;
+        if (xefg_hwnd_wrap)
+            mgpu::diag::info("[MGPU][XEFG] Gpu1Upscale=1 using borderless HWND swapchain so Intel XeSS-FG 3.0 proxy can wrap cleanly.");
         // T1.19 R300k (DcompNoFallback=1 only). Dom: in composition mode the fall-back bridge window is
         // never shown (V49), so the fall-back displays nothing AND goes through CreateSwapChainForHwnd,
         // the call BetterConsole aborts in (his dumps 2026-10-05/08/09). Stop the chain instead.
@@ -1239,6 +1462,9 @@ bool create_present_chain(HWND hwnd)
 
         if (want_dcomp)
         {
+            // v0.7.9: MSDN requires DXGI_ALPHA_MODE_IGNORE or PREMULTIPLIED for CreateSwapChainForComposition
+            // (UNSPECIFIED causes DWM black-screen composition under HDR10 / FP16 scRGB).
+            scd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
             swapchain_hr = factory->CreateSwapChainForComposition(
                 static_cast<IUnknown *>(queue), &scd, nullptr, &sc1);
             if (mgpu::strace::on()) { mgpu::strace::note_chain_kind(true); mgpu::strace::ev(mgpu::strace::R_BT, "CreateSwapChainForComposition", "GPU 1 queue", (unsigned)swapchain_hr); }
@@ -1373,23 +1599,24 @@ bool create_present_chain(HWND hwnd)
             // topmost = TRUE. Layer 4 of the documented four, above whatever
             // the game presents directly to this window. At most two targets
             // exist per window, one topmost and one not.
+            HWND dcomp_target_hwnd = upscale_dcomp ? hwnd : g_game_hwnd;
             IDCompositionTarget *target = nullptr;
-            hr = dcomp->CreateTargetForHwnd(g_game_hwnd, TRUE, &target);
+            hr = dcomp->CreateTargetForHwnd(dcomp_target_hwnd, TRUE, &target);
             if (mgpu::strace::on())
             {
                 char d[96];
-                snprintf(d, sizeof d, "game hwnd=0x%p topmost=TRUE", (void *)g_game_hwnd);
+                snprintf(d, sizeof d, "target hwnd=0x%p topmost=TRUE", (void *)dcomp_target_hwnd);
                 mgpu::strace::ev(mgpu::strace::R_BT, "CreateTargetForHwnd", d, (unsigned)hr);
             }
             if (FAILED(hr))
             {
                 char v49e[720];
                 snprintf(v49e, sizeof v49e,
-                         "[MGPU][V49] CreateTargetForHwnd(game hwnd=0x%p, topmost=TRUE) "
+                         "[MGPU][V49] CreateTargetForHwnd(hwnd=0x%p, topmost=TRUE) "
                          "hr=0x%08X. If something else already holds the topmost slot this is "
                          "what it looks like. DCOMPOSITION_ERROR_ACCESS_DENIED instead means the "
                          "window does not belong to this process.",
-                         (void *)g_game_hwnd, (unsigned)hr);
+                         (void *)dcomp_target_hwnd, (unsigned)hr);
                 mgpu::diag::error(v49e);
                 dcomp->Release();
                 if (d11 != nullptr) { d11->Release(); g_dcomp_d3d11 = nullptr; }
@@ -1441,24 +1668,21 @@ bool create_present_chain(HWND hwnd)
             g_dcomp_target = target;
             g_dcomp_visual = visual;
             g_dcomp_rooted = false;
-            g_dcomp_fit = ini_read_dcomp_fit();   // R271c, once per chain: 0 off, 1 on, 2 auto (absent = auto)
+            g_dcomp_fit = upscale_dcomp ? 0 : ini_read_dcomp_fit();   // R271c, once per chain: 0 off, 1 on, 2 auto (absent = auto)
             if (g_dcomp_fit == 1) dcomp_fit_apply(width, height, "chain creation");   // auto waits for the source size (present_resize)
 
             char v49[760];
             snprintf(v49, sizeof v49,
-                     "[MGPU][V49] COMPOSING INTO THE GAME'S WINDOW. No bridge window is in the "
-                     "Z-order: the neural frame reaches the panel as the topmost "
-                     "DirectComposition visual on the game's own HWND 0x%p, above what the game "
-                     "presents to it. The game is therefore the only window on the desktop and is "
-                     "on top by construction - there is nothing for an engine to detect and "
-                     "nothing for it to lock its own input on. Chain %ux%u. V53: the visual is "
+                     "[MGPU][V49] COMPOSING INTO %s HWND 0x%p. Chain %ux%u. V53: the visual is "
                      "NOT on screen yet - it is rooted on the first frame carrying neural "
                      "output, so until the stream arms you see the game.",
-                     (void *)g_game_hwnd, width, height);
+                     upscale_dcomp ? "THE BRIDGE OVERLAY" : "THE GAME'S",
+                     (void *)dcomp_target_hwnd, width, height);
             mgpu::diag::info(v49);
             }   // V71: end of the composition-succeeded branch
         }
 
+        bool xefg_wrapped = false;
         if (!want_dcomp)
         {
         // T1.18 R300j (BetterConsoleGuard=1 only). Say it before it happens: if this is the last line of a
@@ -1467,17 +1691,29 @@ bool create_present_chain(HWND hwnd)
             mgpu::diag::warn("[MGPU][R300j] entering CreateSwapChainForHwnd WITH BetterConsole.dll "
                              "resident. IF THIS IS THE LAST LINE, IT ABORTED INSIDE BetterConsole "
                              "(stack: ReShade dxgi -> sl.interposer -> BetterConsole -> abort).");
-        swapchain_hr = factory->CreateSwapChainForHwnd(
-            static_cast<IUnknown *>(queue), hwnd, &scd, nullptr, nullptr, &sc1);
-        if (mgpu::strace::on()) { mgpu::strace::note_chain_kind(false); mgpu::strace::ev(mgpu::strace::R_BT, "CreateSwapChainForHwnd", "bridge window", (unsigned)swapchain_hr); }
-        if (FAILED(swapchain_hr))
-            return fail("CreateSwapChainForHwnd", swapchain_hr);
+        // v1.3.0: Try Intel XeSS-FG 3.0.2 proxy swapchain wrapper (starts DISABLED; live toggleable in Num 0).
+        // Uses xefgSwapChainD3D12InitFromSwapChainDesc with ReShade's hooked factory so overlays wrap cleanly.
+        if (mgpu::fg_xess3::wrap_swapchain(dev, queue, factory, hwnd, scd, &sc3))
+        {
+            xefg_wrapped = true;
+            swapchain_hr = S_OK;
+            sc1 = nullptr;
+            if (mgpu::strace::on()) { mgpu::strace::note_chain_kind(false); mgpu::strace::ev(mgpu::strace::R_BT, "XeFGWrapSwapChain", "bridge window", (unsigned)swapchain_hr); }
+        }
+        else
+        {
+            swapchain_hr = factory->CreateSwapChainForHwnd(
+                static_cast<IUnknown *>(queue), hwnd, &scd, nullptr, nullptr, &sc1);
+            if (mgpu::strace::on()) { mgpu::strace::note_chain_kind(false); mgpu::strace::ev(mgpu::strace::R_BT, "CreateSwapChainForHwnd", "bridge window", (unsigned)swapchain_hr); }
+            if (FAILED(swapchain_hr))
+                return fail("CreateSwapChainForHwnd", swapchain_hr);
+        }
         }
 
         // SL4. The object a possibly-wrapped factory just handed us. A factory
         // hands out the objects it makes, so if the factory is a proxy this
         // one is too - and the swapchain is what DLSS Frame Generation wraps.
-        mgpu::slprobe::report_object("bridge swapchain", sc1);
+        mgpu::slprobe::report_object("bridge swapchain", xefg_wrapped ? static_cast<IUnknown *>(sc3) : static_cast<IUnknown *>(sc1));
 
         // Gotcha 5: without this, DXGI installs its own message hook on
         // our window and Alt+Enter toggles it to fullscreen - on the
@@ -1502,12 +1738,15 @@ bool create_present_chain(HWND hwnd)
         // Gotcha 6: CreateSwapChainForHwnd yields IDXGISwapChain1;
         // GetCurrentBackBufferIndex() is on IDXGISwapChain3. Without it
         // the index would be tracked by hand and drift.
-        const HRESULT qhr = sc1->QueryInterface(__uuidof(IDXGISwapChain3),
-                                                reinterpret_cast<void **>(&sc3));
-        if (FAILED(qhr))
-            return fail("QueryInterface(IDXGISwapChain3)", qhr);
-        sc1->Release();
-        sc1 = nullptr;
+        if (!xefg_wrapped)
+        {
+            const HRESULT qhr = sc1->QueryInterface(__uuidof(IDXGISwapChain3),
+                                                    reinterpret_cast<void **>(&sc3));
+            if (FAILED(qhr))
+                return fail("QueryInterface(IDXGISwapChain3)", qhr);
+            sc1->Release();
+            sc1 = nullptr;
+        }
     }
     // R345 (Knownmind, H1): state the chain's colour space before anything is presented into it. This
     // point is reached by BOTH routes (CreateSwapChainForComposition with DcompOverlay=1, and
@@ -1663,6 +1902,15 @@ bool create_present_chain(HWND hwnd)
 // path must not take the stream lock - the lock order in this file is one of
 // the two things that can reach the game.
 static std::atomic<unsigned> g_present_vsync{1u};
+bool present_vsync_enabled() { return g_present_vsync.load(std::memory_order_relaxed) != 0u; }
+void set_present_vsync(bool on)
+{
+    const unsigned nv = on ? 1u : 0u;
+    const unsigned prev = g_present_vsync.exchange(nv, std::memory_order_relaxed);
+    if (prev != nv)
+        mgpu::diag::info(on ? "[MGPU][REFLEX2] Present mode -> VSync FIFO Present(1,0)."
+                            : "[MGPU][REFLEX2] Present mode -> Mailbox Low-Lag Present(0,0) (tear-free DComp latest-frame-wins!).");
+}
 
 // R142. The GAME runtime's depth-tap state, pushed in from dllmain. See the
 // header. Relaxed on both ends: it is read once per present to pick an idle
@@ -1745,8 +1993,262 @@ static std::atomic<int> g_pr_on{0};   // R299: the sampler runs only when the NR
 // own presents never see them set).
 static thread_local ID3D12Resource *t_fg_src = nullptr;
 static thread_local D3D12_RESOURCE_STATES t_fg_rest = D3D12_RESOURCE_STATE_COMMON;
+static thread_local ID3D12Resource *t_fg_dp = nullptr;
+static thread_local bool t_fg_dp_inv = true;
+static thread_local ID3D12Resource *t_fg_hud = nullptr;
+static thread_local ID3D12Resource *t_fg_bg = nullptr;
+static thread_local ID3D12Resource *t_fg_mv = nullptr;
 static thread_local unsigned long long t_present_fv = 0ull;
 void present_override(ID3D12Resource *src, D3D12_RESOURCE_STATES rest) { t_fg_src = src; t_fg_rest = rest; }
+void present_depth_override(ID3D12Resource *dp, bool inverted) { t_fg_dp = dp; t_fg_dp_inv = inverted; }
+void present_aux_override(ID3D12Resource *hud, ID3D12Resource *bg, ID3D12Resource *mv) { t_fg_hud = hud; t_fg_bg = bg; t_fg_mv = mv; }
+
+// v0.9.3: On-demand GPU 1 backbuffer diagnostic snapshot (0 overhead when mgpu_snap.req absent!).
+// Captures pixel-exact post-FG+DP4a+Upscale+FrameWarp output directly from GPU 1 VRAM (works even on HDR10 PQ / occluded desktop).
+namespace
+{
+struct snap_ctx_t
+{
+    unsigned poll_ctr = 0u;
+    int rem = 0;
+    int seq = 0;
+    char prefix[384] = {};
+    wchar_t req_path[MAX_PATH] = {};
+    ID3D12Resource *rb = nullptr;
+    UINT w = 0u, h = 0u, row_pitch = 0u;
+    DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+    bool armed_this_frame = false;
+    bool is_gen = false;
+};
+snap_ctx_t g_snap;
+
+static float snap_pq_to_lin(float v)
+{
+    if (v <= 0.0f) return 0.0f;
+    if (v > 1.0f) v = 1.0f;
+    const float vp = powf(v, 1.0f / 78.84375f);
+    const float num = (vp > 0.8359375f) ? (vp - 0.8359375f) : 0.0f;
+    const float den = 18.8515625f - 18.6875f * vp;
+    if (den <= 1e-6f) return 100.0f;
+    return powf(num / den, 1.0f / 0.1593017578125f) * 100.0f; // 1.0 = 100 nits SDR paper white
+}
+
+static unsigned char snap_lin_to_srgb8(float lin)
+{
+    if (!(lin > 0.0f)) return 0u;
+    // Gentle HDR->SDR Reinhard tonemap anchored around 200 nit game exposure so bright neon & shadows stay crisp
+    const float tm = (lin * 0.55f) / (1.0f + lin * 0.55f);
+    const float s = (tm <= 0.0031308f) ? (tm * 12.92f) : (1.055f * powf(tm, 1.0f / 2.4f) - 0.055f);
+    const int iv = (int)(s * 255.0f + 0.5f);
+    return (unsigned char)(iv < 0 ? 0 : (iv > 255 ? 255 : iv));
+}
+
+static float snap_f16_to_f32(unsigned short h)
+{
+    const unsigned s = (unsigned)(h >> 15) & 1u;
+    const unsigned e = (unsigned)(h >> 10) & 0x1Fu;
+    const unsigned m = (unsigned)h & 0x3FFu;
+    float v = 0.0f;
+    if (e == 0u) v = ldexpf((float)m, -24);
+    else if (e == 31u) v = 0.0f;
+    else v = ldexpf((float)(m | 0x400u), (int)e - 25);
+    return s ? -v : v;
+}
+
+static void snap_release()
+{
+    if (g_snap.rb != nullptr) { g_snap.rb->Release(); g_snap.rb = nullptr; }
+    g_snap.w = g_snap.h = g_snap.row_pitch = 0u;
+    g_snap.fmt = DXGI_FORMAT_UNKNOWN;
+}
+
+static void snap_record_if_req(ID3D12Device *dev, ID3D12GraphicsCommandList *cl, ID3D12Resource *bb)
+{
+    g_snap.armed_this_frame = false;
+    if (dev == nullptr || cl == nullptr || bb == nullptr) return;
+    if (g_snap.rem <= 0)
+    {
+        if ((++g_snap.poll_ctr % 30u) != 0u) return;
+        if (g_snap.req_path[0] == L'\0')
+        {
+            wchar_t mod[MAX_PATH] = {};
+            if (GetModuleFileNameW(mgpu::module_handle(), mod, MAX_PATH) == 0) return;
+            wchar_t *sl = wcsrchr(mod, L'\\');
+            if (sl == nullptr) return;
+            sl[1] = L'\0';
+            _snwprintf_s(g_snap.req_path, MAX_PATH, _TRUNCATE, L"%lsmgpu_snap.req", mod);
+        }
+        if (GetFileAttributesW(g_snap.req_path) == INVALID_FILE_ATTRIBUTES) return;
+        FILE *f = nullptr;
+        if (_wfopen_s(&f, g_snap.req_path, L"rb") != 0 || f == nullptr) return;
+        char buf[512] = {};
+        const size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+        buf[n] = '\0';
+        while (n > 0 && (buf[strlen(buf) - 1] == '\r' || buf[strlen(buf) - 1] == '\n' || buf[strlen(buf) - 1] == ' '))
+            buf[strlen(buf) - 1] = '\0';
+        char *bar = strchr(buf, '|');
+        int cnt = 4;
+        if (bar != nullptr) { *bar = '\0'; cnt = atoi(bar + 1); }
+        if (cnt < 1) cnt = 1;
+        if (cnt > 24) cnt = 24;
+        if (buf[0] == '\0') { DeleteFileW(g_snap.req_path); return; }
+        snprintf(g_snap.prefix, sizeof g_snap.prefix, "%s", buf);
+        g_snap.rem = cnt;
+        g_snap.seq = 0;
+    }
+
+    const bool is_gen_now = (t_fg_src != nullptr && t_fg_rest == D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    // In Curr-first Extrapolation mode, skip stalling on the first REAL frame so the immediately-following GEN frame is captured cleanly!
+    if (g_snap.seq == 0 && !is_gen_now && mgpu::fgfsr::extrap_mode() && t_fg_src != nullptr)
+        return;
+
+    const D3D12_RESOURCE_DESC bd = bb->GetDesc();
+    const UINT bpp = (bd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 8u : 4u;
+    const UINT pitch = ((UINT)bd.Width * bpp + 255u) & ~255u;
+    if (g_snap.rb == nullptr || g_snap.w != (UINT)bd.Width || g_snap.h != bd.Height || g_snap.fmt != bd.Format)
+    {
+        snap_release();
+        D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = (UINT64)pitch * (UINT64)bd.Height;
+        rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+        rd.Format = DXGI_FORMAT_UNKNOWN; rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&g_snap.rb))))
+        {
+            g_snap.rem = 0; DeleteFileW(g_snap.req_path); return;
+        }
+        g_snap.w = (UINT)bd.Width; g_snap.h = bd.Height; g_snap.row_pitch = pitch; g_snap.fmt = bd.Format;
+    }
+
+    D3D12_RESOURCE_BARRIER tr{};
+    tr.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    tr.Transition.pResource = bb;
+    tr.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    tr.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+    tr.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    cl->ResourceBarrier(1, &tr);
+
+    D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
+    src.pResource = bb; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; src.SubresourceIndex = 0;
+    dst.pResource = g_snap.rb; dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dst.PlacedFootprint.Offset = 0;
+    dst.PlacedFootprint.Footprint.Format = bd.Format;
+    dst.PlacedFootprint.Footprint.Width = g_snap.w;
+    dst.PlacedFootprint.Footprint.Height = g_snap.h;
+    dst.PlacedFootprint.Footprint.Depth = 1;
+    dst.PlacedFootprint.Footprint.RowPitch = g_snap.row_pitch;
+    cl->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+
+    tr.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    tr.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+    cl->ResourceBarrier(1, &tr);
+
+    g_snap.armed_this_frame = true;
+    g_snap.is_gen = (t_fg_src != nullptr && t_fg_rest == D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+}
+
+static void snap_finish_if_armed(ID3D12Fence *fence, UINT64 fv, HANDLE ev)
+{
+    if (!g_snap.armed_this_frame || g_snap.rb == nullptr || fence == nullptr || ev == nullptr) return;
+    g_snap.armed_this_frame = false;
+    if (fence->GetCompletedValue() < fv)
+    {
+        if (SUCCEEDED(fence->SetEventOnCompletion(fv, ev)))
+            WaitForSingleObject(ev, 1000);
+    }
+    void *mapped = nullptr;
+    if (SUCCEEDED(g_snap.rb->Map(0, nullptr, &mapped)) && mapped != nullptr)
+    {
+        const UINT W = g_snap.w, H = g_snap.h;
+        const UINT bmp_stride = (W * 3u + 3u) & ~3u;
+        const UINT img_bytes = bmp_stride * H;
+        std::vector<unsigned char> bgr(img_bytes, 0u);
+        const unsigned char *src_base = reinterpret_cast<const unsigned char *>(mapped);
+        for (UINT y = 0; y < H; ++y)
+        {
+            const unsigned char *srow = src_base + (size_t)y * g_snap.row_pitch;
+            unsigned char *drow = bgr.data() + (size_t)(H - 1u - y) * bmp_stride; // bottom-up BMP
+            if (g_snap.fmt == DXGI_FORMAT_R10G10B10A2_UNORM)
+            {
+                const UINT *p32 = reinterpret_cast<const UINT *>(srow);
+                for (UINT x = 0; x < W; ++x)
+                {
+                    const UINT pk = p32[x];
+                    const float pr = (float)(pk & 0x3FFu) / 1023.0f;
+                    const float pg = (float)((pk >> 10u) & 0x3FFu) / 1023.0f;
+                    const float pb = (float)((pk >> 20u) & 0x3FFu) / 1023.0f;
+                    drow[x * 3u + 0u] = snap_lin_to_srgb8(snap_pq_to_lin(pb));
+                    drow[x * 3u + 1u] = snap_lin_to_srgb8(snap_pq_to_lin(pg));
+                    drow[x * 3u + 2u] = snap_lin_to_srgb8(snap_pq_to_lin(pr));
+                }
+            }
+            else if (g_snap.fmt == DXGI_FORMAT_R16G16B16A16_FLOAT)
+            {
+                const unsigned short *p16 = reinterpret_cast<const unsigned short *>(srow);
+                for (UINT x = 0; x < W; ++x)
+                {
+                    drow[x * 3u + 0u] = snap_lin_to_srgb8(snap_f16_to_f32(p16[x * 4u + 2u]));
+                    drow[x * 3u + 1u] = snap_lin_to_srgb8(snap_f16_to_f32(p16[x * 4u + 1u]));
+                    drow[x * 3u + 2u] = snap_lin_to_srgb8(snap_f16_to_f32(p16[x * 4u + 0u]));
+                }
+            }
+            else if (g_snap.fmt == DXGI_FORMAT_B8G8R8A8_UNORM || g_snap.fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)
+            {
+                for (UINT x = 0; x < W; ++x)
+                {
+                    drow[x * 3u + 0u] = srow[x * 4u + 0u];
+                    drow[x * 3u + 1u] = srow[x * 4u + 1u];
+                    drow[x * 3u + 2u] = srow[x * 4u + 2u];
+                }
+            }
+            else
+            {
+                for (UINT x = 0; x < W; ++x)
+                {
+                    drow[x * 3u + 0u] = srow[x * 4u + 2u];
+                    drow[x * 3u + 1u] = srow[x * 4u + 1u];
+                    drow[x * 3u + 2u] = srow[x * 4u + 0u];
+                }
+            }
+        }
+        D3D12_RANGE empty_r{ 0, 0 };
+        g_snap.rb->Unmap(0, &empty_r);
+
+        char fname[512];
+        snprintf(fname, sizeof fname, "%s_%02d_%s_mv%d_ex%d.bmp",
+                 g_snap.prefix, g_snap.seq, g_snap.is_gen ? "GEN" : "REAL",
+                 mgpu::fgfsr::engine_mv_locked() ? 1 : 0,
+                 mgpu::fgfsr::extrap_mode() ? 1 : 0);
+        FILE *fp = nullptr;
+        if (fopen_s(&fp, fname, "wb") == 0 && fp != nullptr)
+        {
+            unsigned char hdr[54] = {};
+            const UINT fsz = 54u + img_bytes;
+            hdr[0] = 'B'; hdr[1] = 'M';
+            memcpy(hdr + 2, &fsz, 4);
+            const UINT off = 54u, dib = 40u;
+            const unsigned short planes = 1u, bpp24 = 24u;
+            memcpy(hdr + 10, &off, 4); memcpy(hdr + 14, &dib, 4);
+            memcpy(hdr + 18, &W, 4);   memcpy(hdr + 22, &H, 4);
+            memcpy(hdr + 26, &planes, 2); memcpy(hdr + 28, &bpp24, 2);
+            memcpy(hdr + 34, &img_bytes, 4);
+            fwrite(hdr, 1, 54, fp);
+            fwrite(bgr.data(), 1, img_bytes, fp);
+            fclose(fp);
+        }
+        ++g_snap.seq;
+    }
+    if (--g_snap.rem <= 0)
+    {
+        DeleteFileW(g_snap.req_path);
+        snap_release();
+        mgpu::diag::info("[MGPU][SNAP] Diagnostic backbuffer capture batch complete.");
+    }
+}
+} // namespace
 // R387 (FGPresentFree=1). The override source is a texture of the frame-generation module, alive until its release(),
 // which joins the pacing thread first. Its size and format are the stream's, fixed for the arm; they are read ONCE
 // under the stream lock (the first paced present) and kept here. Key absent: g_r387_on stays false.
@@ -1776,6 +2278,483 @@ ID3D12CommandQueue *present_queue_addref()
     if (S.queue == nullptr) return nullptr;
     S.queue->AddRef();
     return S.queue;
+}
+
+namespace
+{
+const char *kBlitVSHLSL =
+    "struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+    "VSOut main(uint id : SV_VertexID) {\n"
+    "    VSOut o;\n"
+    "    float2 uv = float2((id << 1) & 2, id & 2);\n"
+    "    o.uv = uv;\n"
+    "    o.pos = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);\n"
+    "    return o;\n"
+    "}\n";
+
+const char *kBlitPSHLSL =
+    "Texture2D<float4> srcTex     : register(t0);\n"
+    "Texture2D<float>  depthTex   : register(t1);\n"
+    "Texture2D<float>  hudMaskTex : register(t2);\n"
+    "Texture2D<float4> bgCacheTex : register(t3);\n"
+    "Texture2D<float4> histTex0   : register(t4);\n"
+    "Texture2D<float4> histTex1   : register(t5);\n"
+    "Texture2D<float4> histTex2   : register(t6);\n"
+    "Texture2D<float4> histTex3   : register(t7);\n"
+    "cbuffer BlitC : register(b0) {\n"
+    "    uint srcW; uint srcH; float dstW; float dstH;\n"
+    "    float warpDu; float warpDv; float rcasSharp; uint filterMode;\n"
+    "    float clarityAmt; uint depthMode; uint hdrMode; uint hudMode;\n"
+    "    uint histMask; uint pad0; uint pad1; uint pad2;\n"
+    "    float hDu0; float hDv0; float hDu1; float hDv1;\n"
+    "    float hDu2; float hDv2; float hDu3; float hDv3;\n"
+    "};\n"
+    "float3 scrgbToPq2020(float3 c) {\n"
+    "    // v0.7.9: ITU-R BT.2087 Rec.709 linear scRGB (1.0 = 80 nits) -> Rec.2020 SMPTE ST.2084 PQ (0..1 -> 0..10000 nits)\n"
+    "    float3 r2020 = float3(\n"
+    "        0.6274040 * c.r + 0.3292820 * c.g + 0.0433136 * c.b,\n"
+    "        0.0690970 * c.r + 0.9195400 * c.g + 0.0113612 * c.b,\n"
+    "        0.0163916 * c.r + 0.0880132 * c.g + 0.8955950 * c.b\n"
+    "    );\n"
+    "    float3 y = clamp(r2020 * 0.008, 0.0, 1.0);\n"
+    "    float3 ym1 = pow(max(y, 1e-10), 0.1593017578125);\n"
+    "    float3 pq  = pow(saturate((0.8359375 + 18.8515625 * ym1) / (1.0 + 18.6875 * ym1)), 78.84375);\n"
+    "    return (y > 1e-9) ? pq : float3(0.0, 0.0, 0.0);\n"
+    "}\n"
+    "float3 cleanTap(float3 v) {\n"
+    "    if (any(isnan(v)) || any(isinf(v))) return float3(0.0, 0.0, 0.0);\n"
+    "    v = max(v, 0.0);\n"
+    "    if (hdrMode == 1u) v = scrgbToPq2020(v);\n"
+    "    return v;\n"
+    "}\n"
+    "float3 easuLoad(int2 c, int2 maxC) {\n"
+    "    float3 v = srcTex.Load(int3(clamp(c, int2(0, 0), maxC), 0)).rgb;\n"
+    "    if (any(isnan(v)) || any(isinf(v))) {\n"
+    "        v = srcTex.Load(int3(clamp(c + int2(1, 0), int2(0, 0), maxC), 0)).rgb;\n"
+    "        if (any(isnan(v)) || any(isinf(v)))\n"
+    "            v = srcTex.Load(int3(clamp(c + int2(-1, 0), int2(0, 0), maxC), 0)).rgb;\n"
+    "        if (any(isnan(v)) || any(isinf(v))) v = float3(0.0, 0.0, 0.0);\n"
+    "    }\n"
+    "    v = max(v, 0.0);\n"
+    "    if (hdrMode == 1u) v = scrgbToPq2020(v);\n"
+    "    return v;\n"
+    "}\n"
+    "float3 sampleHist(uint idx, float2 huv, int2 maxC) {\n"
+    "    float2 hp = saturate(huv) * float2((float)srcW, (float)srcH) - 0.5;\n"
+    "    float2 hf = floor(hp);\n"
+    "    float2 f  = saturate(hp - hf);\n"
+    "    int2 p0 = clamp((int2)hf, int2(0, 0), maxC);\n"
+    "    int2 p1 = clamp(p0 + int2(1, 1), int2(0, 0), maxC);\n"
+    "    float3 t00 = float3(0.0, 0.0, 0.0), t10 = t00, t01 = t00, t11 = t00;\n"
+    "    if (idx == 0u) {\n"
+    "        t00 = histTex0.Load(int3(p0.x, p0.y, 0)).rgb; t10 = histTex0.Load(int3(p1.x, p0.y, 0)).rgb;\n"
+    "        t01 = histTex0.Load(int3(p0.x, p1.y, 0)).rgb; t11 = histTex0.Load(int3(p1.x, p1.y, 0)).rgb;\n"
+    "    } else if (idx == 1u) {\n"
+    "        t00 = histTex1.Load(int3(p0.x, p0.y, 0)).rgb; t10 = histTex1.Load(int3(p1.x, p0.y, 0)).rgb;\n"
+    "        t01 = histTex1.Load(int3(p0.x, p1.y, 0)).rgb; t11 = histTex1.Load(int3(p1.x, p1.y, 0)).rgb;\n"
+    "    } else if (idx == 2u) {\n"
+    "        t00 = histTex2.Load(int3(p0.x, p0.y, 0)).rgb; t10 = histTex2.Load(int3(p1.x, p0.y, 0)).rgb;\n"
+    "        t01 = histTex2.Load(int3(p0.x, p1.y, 0)).rgb; t11 = histTex2.Load(int3(p1.x, p1.y, 0)).rgb;\n"
+    "    } else {\n"
+    "        t00 = histTex3.Load(int3(p0.x, p0.y, 0)).rgb; t10 = histTex3.Load(int3(p1.x, p0.y, 0)).rgb;\n"
+    "        t01 = histTex3.Load(int3(p0.x, p1.y, 0)).rgb; t11 = histTex3.Load(int3(p1.x, p1.y, 0)).rgb;\n"
+    "    }\n"
+    "    return lerp(lerp(cleanTap(t00), cleanTap(t10), f.x), lerp(cleanTap(t01), cleanTap(t11), f.x), f.y);\n"
+    "}\n"
+    "float2 pinholeProject(float2 baseUv, float asp, float du, float dv) {\n"
+    "    float2 ndc = baseUv * 2.0 - 1.0;\n"
+    "    float3 ray = float3(ndc.x, ndc.y * asp, 1.0);\n"
+    "    float yaw = atan(du * 2.0);\n"
+    "    float pit = atan(dv * 2.0 * asp);\n"
+    "    float cy = cos(yaw), sy = sin(yaw);\n"
+    "    float cp = cos(pit), sp = sin(pit);\n"
+    "    float3 r1 = float3(ray.x, ray.y * cp + ray.z * sp, -ray.y * sp + ray.z * cp);\n"
+    "    float3 r2 = float3(r1.x * cy + r1.z * sy, r1.y, -r1.x * sy + r1.z * cy);\n"
+    "    float invZ = 1.0 / max(r2.z, 0.15);\n"
+    "    return float2(r2.x * invZ, r2.y * invZ / max(asp, 1e-4)) * 0.5 + 0.5;\n"
+    "}\n"
+    "float2 mirrorUv(float2 u) {\n"
+    "    return abs(frac((u + 1.0) * 0.5) * 2.0 - 1.0);\n"
+    "}\n"
+    "float3 sampleMirrorBilin(float2 rawUv, int2 maxC) {\n"
+    "    float2 muv = mirrorUv(rawUv);\n"
+    "    float2 mp  = muv * float2((float)srcW, (float)srcH) - 0.5;\n"
+    "    float2 mf  = floor(mp);\n"
+    "    float2 f   = saturate(mp - mf);\n"
+    "    int2 p0 = clamp((int2)mf, int2(0, 0), maxC);\n"
+    "    int2 p1 = clamp(p0 + int2(1, 1), int2(0, 0), maxC);\n"
+    "    float3 m00 = easuLoad(int2(p0.x, p0.y), maxC);\n"
+    "    float3 m10 = easuLoad(int2(p1.x, p0.y), maxC);\n"
+    "    float3 m01 = easuLoad(int2(p0.x, p1.y), maxC);\n"
+    "    float3 m11 = easuLoad(int2(p1.x, p1.y), maxC);\n"
+    "    return lerp(lerp(m00, m10, f.x), lerp(m01, m11, f.x), f.y);\n"
+    "}\n"
+    "float3 applyOobReflex2(float3 col, float2 baseUv, float2 rawWuv, float asp, float oobD, int2 maxC) {\n"
+    "    if (oobD <= 1e-5) return col;\n"
+    "    bool histHit = false;\n"
+    "    float hDuA[4] = { hDu0, hDu1, hDu2, hDu3 };\n"
+    "    float hDvA[4] = { hDv0, hDv1, hDv2, hDv3 };\n"
+    "    [unroll] for (uint hi = 0u; hi < 4u; ++hi) {\n"
+    "        if (!histHit && ((histMask & (1u << hi)) != 0u)) {\n"
+    "            float2 huv = pinholeProject(baseUv, asp, warpDu + hDuA[hi], warpDv + hDvA[hi]);\n"
+    "            if (huv.x >= 0.004 && huv.x <= 0.996 && huv.y >= 0.004 && huv.y <= 0.996) {\n"
+    "                float3 hCol = sampleHist(hi, huv, maxC);\n"
+    "                float seamW = smoothstep(0.0, 0.006, oobD);\n"
+    "                col = lerp(col, hCol, seamW);\n"
+    "                histHit = true;\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "    if (!histHit) {\n"
+    "        float3 mCol = sampleMirrorBilin(rawWuv, maxC);\n"
+    "        float seamW = smoothstep(0.0, 0.004, oobD);\n"
+    "        col = lerp(col, mCol, seamW);\n"
+    "    }\n"
+    "    return col;\n"
+    "}\n"
+    "float easuLuma(float3 c) {\n"
+    "    return 0.5 * c.b + (0.5 * c.r + c.g);\n"
+    "}\n"
+    "float lanczos2w(float x) {\n"
+    "    float ax = abs(x);\n"
+    "    if (ax < 1e-4) return 1.0;\n"
+    "    if (ax >= 2.0) return 0.0;\n"
+    "    float px = 3.14159265 * ax;\n"
+    "    return (sin(px) / px) * (sin(px * 0.5) / (px * 0.5));\n"
+    "}\n"
+    "void easuSet(inout float2 dir, inout float len, float w, float C, float L, float R, float T, float D) {\n"
+    "    float lenX = max(abs(R - C), abs(C - L));\n"
+    "    float dirX = R - L;\n"
+    "    dir.x += dirX * w;\n"
+    "    lenX = saturate(abs(dirX) / max(lenX, 1e-5));\n"
+    "    len += (lenX * lenX) * w;\n"
+    "    float lenY = max(abs(D - C), abs(C - T));\n"
+    "    float dirY = D - T;\n"
+    "    dir.y += dirY * w;\n"
+    "    lenY = saturate(abs(dirY) / max(lenY, 1e-5));\n"
+    "    len += (lenY * lenY) * w;\n"
+    "}\n"
+    "void easuTap(inout float3 aC, inout float aW, float2 off, float2 dir, float2 len2, float lob, float clp, float3 c) {\n"
+    "    float2 v = float2(off.x * dir.x + off.y * dir.y, off.x * (-dir.y) + off.y * dir.x) * len2;\n"
+    "    float d2 = min(dot(v, v), clp);\n"
+    "    float wB = 0.4 * d2 - 1.0;\n"
+    "    float wA = lob * d2 - 1.0;\n"
+    "    wB *= wB;\n"
+    "    wA *= wA;\n"
+    "    float w = ((25.0 / 16.0) * wB - (25.0 / 16.0 - 1.0)) * wA;\n"
+    "    aC += c * w;\n"
+    "    aW += w;\n"
+    "}\n"
+    "float hudBilin(float2 u, uint hw, uint hh) {\n"
+    "    float2 pos = saturate(u) * float2((float)hw, (float)hh) - 0.5;\n"
+    "    int2 hmax = int2((int)hw - 1, (int)hh - 1);\n"
+    "    int2 p0 = clamp(int2(floor(pos)), int2(0, 0), hmax);\n"
+    "    int2 p1 = clamp(p0 + int2(1, 1), int2(0, 0), hmax);\n"
+    "    float2 f = saturate(pos - float2(p0));\n"
+    "    float h00 = hudMaskTex.Load(int3(p0.x, p0.y, 0));\n"
+    "    float h10 = hudMaskTex.Load(int3(p1.x, p0.y, 0));\n"
+    "    float h01 = hudMaskTex.Load(int3(p0.x, p1.y, 0));\n"
+    "    float h11 = hudMaskTex.Load(int3(p1.x, p1.y, 0));\n"
+    "    return lerp(lerp(h00, h10, f.x), lerp(h01, h11, f.x), f.y);\n"
+    "}\n"
+    "float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {\n"
+    "    // v0.9.9 (Reflex 2): True Rigid 3D Pinhole Late-Latched FrameWarp inside 3.0% Seamless Overscan\n"
+    "    // + 4-Frame Camera-Yaw Temporal Border History Fill (real historical world pixels on OOB strips)!\n"
+    "    float overscan = (float)((hudMode >> 8u) & 1023u) * 0.0001;\n"
+    "    float2 baseUv = (overscan > 1e-5) ? ((uv - 0.5) * (1.0 - 2.0 * overscan) + 0.5) : uv;\n"
+    "    float asp = dstH / max(dstW, 1.0);\n"
+    "    float2 wuv = baseUv;\n"
+    "    if (abs(warpDu) + abs(warpDv) > 1e-6) {\n"
+    "        wuv = pinholeProject(baseUv, asp, warpDu, warpDv);\n"
+    "    }\n"
+    "    float2 rawWuv = wuv;\n"
+    "    float2 oobV = max(max(-rawWuv, rawWuv - 1.0), 0.0);\n"
+    "    float oobD = max(oobV.x, oobV.y);\n"
+    "    wuv = saturate(rawWuv);\n"
+    "    float2 pp = wuv * float2((float)srcW, (float)srcH) - 0.5;\n"
+    "    float2 fp = floor(pp);\n"
+    "    float2 p = pp - fp;\n"
+    "    int2 ip = (int2)fp;\n"
+    "    int2 maxC = int2((int)srcW - 1, (int)srcH - 1);\n"
+    "    bool isPq = (hdrMode == 1u || hdrMode == 2u);\n"
+    "    if (srcW == (uint)dstW && srcH == (uint)dstH) {\n"
+    "        float3 c00 = easuLoad(ip + int2(0, 0), maxC);\n"
+    "        float3 c10 = easuLoad(ip + int2(1, 0), maxC);\n"
+    "        float3 c01 = easuLoad(ip + int2(0, 1), maxC);\n"
+    "        float3 c11 = easuLoad(ip + int2(1, 1), maxC);\n"
+    "        float3 col = lerp(lerp(c00, c10, p.x), lerp(c01, c11, p.x), p.y);\n"
+    "        float3 col0 = col;\n"
+    "        float3 mn4 = min(col, min(min(c00, c10), min(c01, c11)));\n"
+    "        float3 mx4 = max(col, max(max(c00, c10), max(c01, c11)));\n"
+    "        float pqHiGuard = isPq ? (1.0 - smoothstep(0.62, 0.80, max(col.r, max(col.g, col.b)))) : 1.0;\n"
+    "        if (rcasSharp > 0.005) {\n"
+    "            // v1.1.7: Crisp, dot-free RCAS calibrated for HDR10 PQ & SDR with strict local anti-ringing!\n"
+    "            float3 n = lerp(lerp(easuLoad(ip + int2(0, -1), maxC), easuLoad(ip + int2(1, -1), maxC), p.x),\n"
+    "                            lerp(c00, c10, p.x), p.y);\n"
+    "            float3 s = lerp(lerp(c01, c11, p.x),\n"
+    "                            lerp(easuLoad(ip + int2(0,  2), maxC), easuLoad(ip + int2(1,  2), maxC), p.x), p.y);\n"
+    "            float3 w = lerp(lerp(easuLoad(ip + int2(-1, 0), maxC), c00, p.x),\n"
+    "                            lerp(easuLoad(ip + int2(-1, 1), maxC), c01, p.x), p.y);\n"
+    "            float3 e = lerp(lerp(c10, easuLoad(ip + int2( 2, 0), maxC), p.x),\n"
+    "                            lerp(c11, easuLoad(ip + int2( 2, 1), maxC), p.x), p.y);\n"
+    "            float3 avg4 = 0.25 * (n + s + w + e);\n"
+    "            mn4  = min(col, min(min(n, s), min(w, e)));\n"
+    "            mx4  = max(col, max(max(n, s), max(w, e)));\n"
+    "            float3 headroom = lerp(min(mn4, max(1.0 - mx4, 0.0)), mn4, step(1.0, mx4));\n"
+    "            float3 amp  = sqrt(saturate(headroom / max(mx4, 1e-4)));\n"
+    "            float3 hf   = col - avg4;\n"
+    "            float3 hfS  = lerp(hf * (isPq ? 0.40 : 0.65), hf, step(0.0, hf));\n"
+    "            float  effS = rcasSharp * (isPq ? 0.48 : 1.0) * pqHiGuard;\n"
+    "            float  lim  = (isPq ? 0.055 : 0.22) * rcasSharp * pqHiGuard;\n"
+    "            float3 boost = clamp(hfS * (effS * 2.2 * (0.30 + 0.70 * amp)), -lim * (isPq ? 0.40 : 0.60), lim);\n"
+    "            col = max(col + boost, 0.0);\n"
+    "        }\n"
+    "        if (clarityAmt > 0.005) {\n"
+    "            float3 wAvg = 0.125 * (\n"
+    "                easuLoad(ip + int2( 0, -3), maxC) + easuLoad(ip + int2( 0,  3), maxC) +\n"
+    "                easuLoad(ip + int2(-3,  0), maxC) + easuLoad(ip + int2( 3,  0), maxC) +\n"
+    "                easuLoad(ip + int2(-2, -2), maxC) + easuLoad(ip + int2( 2, -2), maxC) +\n"
+    "                easuLoad(ip + int2(-2,  2), maxC) + easuLoad(ip + int2( 2,  2), maxC));\n"
+    "            float  dLim = isPq ? 0.065 : 0.22;\n"
+    "            float3 diff = clamp(col - wAvg, -dLim, dLim);\n"
+    "            diff = lerp(diff * (isPq ? 0.35 : 0.60), diff, step(0.0, diff));\n"
+    "            float lumaP = saturate(1.0 - abs(easuLuma(col) * 0.5 - 0.5) * 1.2);\n"
+    "            float effC  = clarityAmt * (isPq ? 0.42 : 1.0) * pqHiGuard;\n"
+    "            col = max(col + diff * (effC * 1.45 * (0.35 + 0.65 * lumaP)), 0.0);\n"
+    "        }\n"
+    "        if (rcasSharp > 0.005 || clarityAmt > 0.005) {\n"
+    "            float negCap = isPq ? (0.018 * rcasSharp + 0.022 * clarityAmt) : (0.065 * rcasSharp + 0.075 * clarityAmt);\n"
+    "            float posCap = isPq ? (0.032 * rcasSharp + 0.038 * clarityAmt) : (0.110 * rcasSharp + 0.120 * clarityAmt);\n"
+    "            col = clamp(col, max(max(mn4, col0 - negCap), 0.0), mx4 + posCap);\n"
+    "        }\n"
+    "        col = applyOobReflex2(col, baseUv, rawWuv, asp, oobD, maxC);\n"
+    "        return float4(max(col, 0.0), 1.0);\n"
+    "    }\n"
+    "    float3 b = easuLoad(ip + int2( 0, -1), maxC);\n"
+    "    float3 c = easuLoad(ip + int2( 1, -1), maxC);\n"
+    "    float3 e = easuLoad(ip + int2(-1,  0), maxC);\n"
+    "    float3 f = easuLoad(ip + int2( 0,  0), maxC);\n"
+    "    float3 g = easuLoad(ip + int2( 1,  0), maxC);\n"
+    "    float3 h = easuLoad(ip + int2( 2,  0), maxC);\n"
+    "    float3 i = easuLoad(ip + int2(-1,  1), maxC);\n"
+    "    float3 j = easuLoad(ip + int2( 0,  1), maxC);\n"
+    "    float3 k = easuLoad(ip + int2( 1,  1), maxC);\n"
+    "    float3 l = easuLoad(ip + int2( 2,  1), maxC);\n"
+    "    float3 n = easuLoad(ip + int2( 0,  2), maxC);\n"
+    "    float3 o = easuLoad(ip + int2( 1,  2), maxC);\n"
+    "    float3 min4 = min(min(f, g), min(j, k));\n"
+    "    float3 max4 = max(max(f, g), max(j, k));\n"
+    "    float3 col = f;\n"
+    "    if (filterMode == 1u) {\n"
+    "        // v0.7.2: Sharp Lanczos-3 (16-tap separable Lanczos-2 with anti-ringing clamp -> crisp fine detail!)\n"
+    "        float3 a = easuLoad(ip + int2(-1, -1), maxC);\n"
+    "        float3 d = easuLoad(ip + int2( 2, -1), maxC);\n"
+    "        float3 m = easuLoad(ip + int2(-1,  2), maxC);\n"
+    "        float3 q = easuLoad(ip + int2( 2,  2), maxC);\n"
+    "        float wx0 = lanczos2w(-1.0 - p.x), wx1 = lanczos2w(0.0 - p.x), wx2 = lanczos2w(1.0 - p.x), wx3 = lanczos2w(2.0 - p.x);\n"
+    "        float wy0 = lanczos2w(-1.0 - p.y), wy1 = lanczos2w(0.0 - p.y), wy2 = lanczos2w(1.0 - p.y), wy3 = lanczos2w(2.0 - p.y);\n"
+    "        float3 row0 = a * wx0 + b * wx1 + c * wx2 + d * wx3;\n"
+    "        float3 row1 = e * wx0 + f * wx1 + g * wx2 + h * wx3;\n"
+    "        float3 row2 = i * wx0 + j * wx1 + k * wx2 + l * wx3;\n"
+    "        float3 row3 = m * wx0 + n * wx1 + o * wx2 + q * wx3;\n"
+    "        float wSum = (wx0 + wx1 + wx2 + wx3) * (wy0 + wy1 + wy2 + wy3);\n"
+    "        float3 lanc = (row0 * wy0 + row1 * wy1 + row2 * wy2 + row3 * wy3) / max(wSum, 1e-5);\n"
+    "        float3 pad = isPq ? float3(0.0, 0.0, 0.0) : ((max4 - min4) * 0.15);\n"
+    "        col = clamp(lanc, max(min4 - pad, 0.0), max4 + pad);\n"
+    "    } else {\n"
+    "        float bL = easuLuma(b), cL = easuLuma(c);\n"
+    "        float eL = easuLuma(e), fL = easuLuma(f), gL = easuLuma(g), hL = easuLuma(h);\n"
+    "        float iL = easuLuma(i), jL = easuLuma(j), kL = easuLuma(k), lL = easuLuma(l);\n"
+    "        float nL = easuLuma(n), oL = easuLuma(o);\n"
+    "        float2 dir = float2(0.0, 0.0);\n"
+    "        float len = 0.0;\n"
+    "        easuSet(dir, len, (1.0 - p.x) * (1.0 - p.y), fL, eL, gL, bL, jL);\n"
+    "        easuSet(dir, len, p.x         * (1.0 - p.y), gL, fL, hL, cL, kL);\n"
+    "        easuSet(dir, len, (1.0 - p.x) * p.y,         jL, iL, kL, fL, nL);\n"
+    "        easuSet(dir, len, p.x         * p.y,         kL, jL, lL, gL, oL);\n"
+    "        float dirR = dot(dir, dir);\n"
+    "        bool zro = dirR < (1.0 / 32768.0);\n"
+    "        dir = zro ? float2(1.0, 0.0) : (dir * rsqrt(max(dirR, 1e-10)));\n"
+    "        len *= 0.5;\n"
+    "        len *= len;\n"
+    "        float stretch = dot(dir, dir) / max(max(abs(dir.x), abs(dir.y)), 1e-5);\n"
+    "        float2 len2 = float2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);\n"
+    "        float lob = 0.5 + ((0.25 - 0.04) - 0.5) * len;\n"
+    "        float clp = rcp(lob);\n"
+    "        float3 aC = float3(0.0, 0.0, 0.0);\n"
+    "        float aW = 0.0;\n"
+    "        easuTap(aC, aW, float2( 0.0, -1.0) - p, dir, len2, lob, clp, b);\n"
+    "        easuTap(aC, aW, float2( 1.0, -1.0) - p, dir, len2, lob, clp, c);\n"
+    "        easuTap(aC, aW, float2(-1.0,  0.0) - p, dir, len2, lob, clp, e);\n"
+    "        easuTap(aC, aW, float2( 0.0,  0.0) - p, dir, len2, lob, clp, f);\n"
+    "        easuTap(aC, aW, float2( 1.0,  0.0) - p, dir, len2, lob, clp, g);\n"
+    "        easuTap(aC, aW, float2( 2.0,  0.0) - p, dir, len2, lob, clp, h);\n"
+    "        easuTap(aC, aW, float2(-1.0,  1.0) - p, dir, len2, lob, clp, i);\n"
+    "        easuTap(aC, aW, float2( 0.0,  1.0) - p, dir, len2, lob, clp, j);\n"
+    "        easuTap(aC, aW, float2( 1.0,  1.0) - p, dir, len2, lob, clp, k);\n"
+    "        easuTap(aC, aW, float2( 2.0,  1.0) - p, dir, len2, lob, clp, l);\n"
+    "        easuTap(aC, aW, float2( 0.0,  2.0) - p, dir, len2, lob, clp, n);\n"
+    "        easuTap(aC, aW, float2( 1.0,  2.0) - p, dir, len2, lob, clp, o);\n"
+    "        col = clamp(aC / max(aW, 1e-5), min4, max4);\n"
+    "    }\n"
+    "    float3 col0 = col;\n"
+    "    float pqHiGuard = isPq ? (1.0 - smoothstep(0.62, 0.80, max(col.r, max(col.g, col.b)))) : 1.0;\n"
+    "    if (rcasSharp > 0.005) {\n"
+    "        // v1.1.7: Exact subpixel-centered 4-neighbor RCAS calibrated for HDR10 PQ & SDR with strict local anti-ringing!\n"
+    "        float3 rn = lerp(lerp(b, c, p.x), lerp(f, g, p.x), p.y);\n"
+    "        float3 rs = lerp(lerp(j, k, p.x), lerp(n, o, p.x), p.y);\n"
+    "        float3 rw = lerp(lerp(e, f, p.x), lerp(i, j, p.x), p.y);\n"
+    "        float3 re = lerp(lerp(g, h, p.x), lerp(k, l, p.x), p.y);\n"
+    "        float3 avg4 = 0.25 * (rn + rs + rw + re);\n"
+    "        float3 mn4c = min(col, min(min(rn, rs), min(rw, re)));\n"
+    "        float3 mx4c = max(col, max(max(rn, rs), max(rw, re)));\n"
+    "        float3 headroom = lerp(min(mn4c, max(1.0 - mx4c, 0.0)), mn4c, step(1.0, mx4c));\n"
+    "        float3 amp  = sqrt(saturate(headroom / max(mx4c, 1e-4)));\n"
+    "        float3 hf   = col - avg4;\n"
+    "        float3 hfS  = lerp(hf * (isPq ? 0.40 : 0.65), hf, step(0.0, hf));\n"
+    "        float  effS = rcasSharp * (isPq ? 0.48 : 1.0) * pqHiGuard;\n"
+    "        float  lim  = (isPq ? 0.055 : 0.22) * rcasSharp * pqHiGuard;\n"
+    "        float3 boost = clamp(hfS * (effS * 2.2 * (0.30 + 0.70 * amp)), -lim * (isPq ? 0.40 : 0.60), lim);\n"
+    "        col = max(col + boost, 0.0);\n"
+    "    }\n"
+    "    if (clarityAmt > 0.005) {\n"
+    "        float3 wAvg = 0.25 * (easuLoad(ip + int2(0, -2), maxC) + easuLoad(ip + int2(0, 3), maxC) +\n"
+    "                              easuLoad(ip + int2(-2, 0), maxC) + easuLoad(ip + int2(3, 0), maxC));\n"
+    "        float  dLim = isPq ? 0.065 : 0.22;\n"
+    "        float3 diff = clamp(col - wAvg, -dLim, dLim);\n"
+    "        diff = lerp(diff * (isPq ? 0.35 : 0.60), diff, step(0.0, diff));\n"
+    "        float lumaP = saturate(1.0 - abs(easuLuma(col) * 0.5 - 0.5) * 1.2);\n"
+    "        float effC  = clarityAmt * (isPq ? 0.42 : 1.0) * pqHiGuard;\n"
+    "        col = max(col + diff * (effC * 1.45 * (0.35 + 0.65 * lumaP)), 0.0);\n"
+    "    }\n"
+    "    if (rcasSharp > 0.005 || clarityAmt > 0.005) {\n"
+    "        float negCap = isPq ? (0.018 * rcasSharp + 0.022 * clarityAmt) : (0.065 * rcasSharp + 0.075 * clarityAmt);\n"
+    "        float posCap = isPq ? (0.032 * rcasSharp + 0.038 * clarityAmt) : (0.110 * rcasSharp + 0.120 * clarityAmt);\n"
+    "        col = clamp(col, max(max(min4, col0 - negCap), 0.0), max4 + posCap);\n"
+    "    }\n"
+    "    col = applyOobReflex2(col, baseUv, rawWuv, asp, oobD, maxC);\n"
+    "    return float4(max(col, 0.0), 1.0);\n"
+    "}\n";
+
+bool ensure_blit_pso(ID3D12Device *dev, DXGI_FORMAT fmt, state &S,
+                     ID3D12RootSignature *&out_rs, ID3D12PipelineState *&out_pso,
+                     ID3D12DescriptorHeap *&out_heap)
+{
+    std::lock_guard<std::mutex> lk(S.cs);
+    if (S.blit_init_failed) return false;
+    if (S.blit_pso != nullptr && S.blit_pso_fmt == fmt && S.blit_rs != nullptr && S.blit_srv_heap != nullptr)
+    {
+        out_rs = S.blit_rs; out_pso = S.blit_pso; out_heap = S.blit_srv_heap;
+        return true;
+    }
+    if (S.blit_srv_heap == nullptr)
+    {
+        D3D12_DESCRIPTOR_HEAP_DESC hd{};
+        hd.NumDescriptors = state::PRESENT_SLOTS * 8u;
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&S.blit_srv_heap))))
+        {
+            S.blit_init_failed = true;
+            mgpu::diag::error("[MGPU][UPSCALE] CreateDescriptorHeap failed for Catmull-Rom blit.");
+            return false;
+        }
+    }
+    if (S.blit_rs == nullptr)
+    {
+        D3D12_DESCRIPTOR_RANGE rng{};
+        rng.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        rng.NumDescriptors = 8;
+        rng.BaseShaderRegister = 0;
+        D3D12_ROOT_PARAMETER rp[2] = {};
+        rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        rp[0].DescriptorTable.NumDescriptorRanges = 1;
+        rp[0].DescriptorTable.pDescriptorRanges = &rng;
+        rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        rp[1].Constants.ShaderRegister = 0;
+        rp[1].Constants.Num32BitValues = 24;
+        rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_ROOT_SIGNATURE_DESC rsd{};
+        rsd.NumParameters = 2;
+        rsd.pParameters = rp;
+        ID3DBlob *sig = nullptr, *err = nullptr;
+        HRESULT hr = D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err);
+        if (err != nullptr) { err->Release(); err = nullptr; }
+        if (SUCCEEDED(hr))
+        {
+            hr = dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(),
+                                          IID_PPV_ARGS(&S.blit_rs));
+            sig->Release();
+        }
+        if (FAILED(hr) || S.blit_rs == nullptr)
+        {
+            S.blit_init_failed = true;
+            mgpu::diag::error("[MGPU][UPSCALE] CreateRootSignature failed for Catmull-Rom blit.");
+            return false;
+        }
+    }
+    if (S.blit_pso != nullptr) { S.blit_pso->Release(); S.blit_pso = nullptr; }
+
+    typedef HRESULT (WINAPI *pfn_dc)(LPCVOID, SIZE_T, LPCSTR, const void *, void *, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob **, ID3DBlob **);
+    HMODULE dc = LoadLibraryW(L"d3dcompiler_47.dll");
+    pfn_dc p_comp = (dc != nullptr) ? (pfn_dc)GetProcAddress(dc, "D3DCompile") : nullptr;
+    if (p_comp == nullptr)
+    {
+        S.blit_init_failed = true;
+        mgpu::diag::error("[MGPU][UPSCALE] d3dcompiler_47.dll / D3DCompile missing for Catmull-Rom blit.");
+        return false;
+    }
+    ID3DBlob *vs = nullptr, *ps = nullptr, *err = nullptr;
+    HRESULT hr = p_comp(kBlitVSHLSL, strlen(kBlitVSHLSL), "blit_vs", nullptr, nullptr, "main", "vs_5_0", 0, 0, &vs, &err);
+    if (SUCCEEDED(hr))
+    {
+        if (err != nullptr) { err->Release(); err = nullptr; }
+        hr = p_comp(kBlitPSHLSL, strlen(kBlitPSHLSL), "blit_ps", nullptr, nullptr, "main", "ps_5_0", 0, 0, &ps, &err);
+    }
+    if (FAILED(hr))
+    {
+        char msg[400];
+        snprintf(msg, sizeof msg, "[MGPU][UPSCALE] Blit shader compile failed hr=0x%08X %s",
+                 (unsigned)hr, (err != nullptr) ? (const char *)err->GetBufferPointer() : "");
+        mgpu::diag::error(msg);
+        if (err != nullptr) err->Release();
+        if (vs != nullptr) vs->Release();
+        if (ps != nullptr) ps->Release();
+        S.blit_init_failed = true;
+        return false;
+    }
+    if (err != nullptr) { err->Release(); err = nullptr; }
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+    pd.pRootSignature = S.blit_rs;
+    pd.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+    pd.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+    pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    pd.SampleMask = UINT_MAX;
+    pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pd.DepthStencilState.DepthEnable = FALSE;
+    pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pd.NumRenderTargets = 1;
+    pd.RTVFormats[0] = fmt;
+    pd.SampleDesc.Count = 1;
+    hr = dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&S.blit_pso));
+    vs->Release();
+    ps->Release();
+    if (FAILED(hr) || S.blit_pso == nullptr)
+    {
+        S.blit_init_failed = true;
+        char msg[200];
+        snprintf(msg, sizeof msg, "[MGPU][UPSCALE] CreateGraphicsPipelineState failed hr=0x%08X fmt=%d",
+                 (unsigned)hr, (int)fmt);
+        mgpu::diag::error(msg);
+        return false;
+    }
+    S.blit_pso_fmt = fmt;
+    out_rs = S.blit_rs; out_pso = S.blit_pso; out_heap = S.blit_srv_heap;
+    return true;
+}
 }
 
 bool present_frame(float r, float g, float b)
@@ -2112,18 +3091,427 @@ bool present_frame(float r, float g, float b)
         std::lock_guard<std::mutex> lk(S.cs);
         bbfmt = S.chain_fmt;
     }
-    if (nsrc != nullptr && nfmt == bbfmt && bbfmt != DXGI_FORMAT_UNKNOWN &&
+    mgpu::twarp::init(dev);
+    double tw_uw_ms = 0.0;
+    bool pwait_done = false;
+    bool vrr_paced = false;
+    const bool scrgb_to_pq10 =
+        (nfmt == DXGI_FORMAT_R16G16B16A16_FLOAT && bbfmt == DXGI_FORMAT_R10G10B10A2_UNORM && gpu1_upscale_mode());
+    if (nsrc != nullptr && (nfmt == bbfmt || scrgb_to_pq10) && bbfmt != DXGI_FORMAT_UNKNOWN &&
         nw >= 1 && nh >= 1)
     {
-        // P7.0: the CHAIN's size, not the 1280x720 T4 fixed. When the chain
-        // has been resized to the source these are equal and the "crop" is the
-        // whole frame - which is the point: still one CopyTextureRegion, still
-        // no resampling anywhere in our code.
         UINT bw = 1280u, bh = 720u;
         {
             std::lock_guard<std::mutex> lk(S.cs);
             if (S.chain_w != 0 && S.chain_h != 0) { bw = S.chain_w; bh = S.chain_h; }
         }
+        static const bool race_probe = ui_ini_read("PresentRaceProbe", 0) == 1;
+        const float color_pre[4] = { 0.030f, 0.032f, 0.035f, 1.0f };
+        const float color_probe[4] = { 1.0f, 0.0f, 1.0f, 1.0f };
+
+        D3D12_RESOURCE_STATES lrest = D3D12_RESOURCE_STATE_COPY_DEST;
+        float spos = 0.5f;
+        ID3D12Resource *lsrc = stream_present_split_left(lrest, spos);
+
+        ID3D12RootSignature *blit_rs = nullptr;
+        ID3D12PipelineState *blit_pso = nullptr;
+        ID3D12DescriptorHeap *blit_heap = nullptr;
+        const bool do_upscale =
+            gpu1_upscale_mode() && lsrc == nullptr && (scrgb_to_pq10 || nw != bw || nh != bh || mgpu::twarp::warp_enabled()) &&
+            ensure_blit_pso(dev, bbfmt, S, blit_rs, blit_pso, blit_heap);
+
+        if (do_upscale)
+        {
+            UINT vw = bw, vh = bh;
+            if ((UINT64)nw * (UINT64)bh > (UINT64)nh * (UINT64)bw)
+            {
+                vh = (UINT)(((UINT64)bw * (UINT64)nh) / (UINT64)nw);
+                if (vh < 1u) vh = 1u;
+            }
+            else if ((UINT64)nw * (UINT64)bh < (UINT64)nh * (UINT64)bw)
+            {
+                vw = (UINT)(((UINT64)bh * (UINT64)nw) / (UINT64)nh);
+                if (vw < 1u) vw = 1u;
+            }
+            const UINT vx = (bw - vw) / 2u;
+            const UINT vy = (bh - vh) / 2u;
+            if (race_probe)
+                cl->ClearRenderTargetView(rtv, color_probe, 0, nullptr);
+            else if (vw != bw || vh != bh)
+                cl->ClearRenderTargetView(rtv, color_pre, 0, nullptr);
+
+            // v1.0.0: TRUE JUST-IN-TIME LATE-LATCHING before shader timer! Wait for VBlank flip slot OR VRR/Mailbox timer FIRST
+            // so consume_warp_pose() samples the 1000 Hz mouse 0.10 ms BEFORE GPU 1 warp + Present,
+            // while uw_q0..uw_q1 measures ONLY actual GPU/blit record time (~0.10 ms)!
+            const UINT pi_interval_pre =
+                (nsrc == nullptr || g_present_vsync.load(std::memory_order_relaxed) != 0u) ? 1u : 0u;
+            if (pi_interval_pre != 0u && mgpu::twarp::warp_active_now() && mgpu::pwait::on())
+            {
+                mgpu::pwait::before_present();
+                pwait_done = true;
+            }
+            else if (pi_interval_pre == 0u && nsrc != nullptr)
+            {
+                mgpu::twarp::pace_vrr_before_present();
+                vrr_paced = true;
+            }
+            LARGE_INTEGER uw_q0{}, uw_q1{}, uw_qf{};
+            const bool uw_tm = mgpu::twarp::telemetry_enabled();
+            if (uw_tm) { QueryPerformanceFrequency(&uw_qf); QueryPerformanceCounter(&uw_q0); }
+
+            // Stage 2: Try Intel XeSS 2.0 DP4a on GTX 1060 (when Gpu1XeSS=1 and upscaling needed).
+            // v0.9.4 HARD SAFETY GUARD: NEVER run Intel XeSS 2.0 DP4a on S.queue concurrently with StatFusion v3.3 DP4a on s.nq!
+            // Dual-queue DP4a saturation on Pascal GP106 over USB4 caused Dxgkrnl 0x193 ProcessDeadlockThread TDRs.
+            const int fg_em_x = mgpu::fgfsr::engine_mode();
+            const bool dp4a_fg_active_now = mgpu::fg::on() && !mgpu::fg::live_igpu_mode() &&
+                                            ((fg_em_x == 2 && mgpu::rife_v425::ready()) ||
+                                             (fg_em_x == 0 && !mgpu::fgfsr::extrap_mode() &&
+                                              mgpu::sf3_dp4a::ready() && mgpu::sf3_dp4a::enabled()));
+            static bool s_xess_guard_logged = false;
+            const bool allow_xess = (nw != vw || nh != vh) && mgpu::xess_g1::enabled() && !dp4a_fg_active_now;
+            if (dp4a_fg_active_now && mgpu::xess_g1::enabled() && !s_xess_guard_logged)
+            {
+                s_xess_guard_logged = true;
+                mgpu::diag::warn("[MGPU][XESS] Blocked concurrent Intel XeSS 2.0 DP4a while DP4a FrameGen (RIFE/StatFusion) is active (prevents GTX 1060 0x193 deadlock) -> using Stage 2 Lanczos-3/EASU.");
+            }
+            else if (!dp4a_fg_active_now)
+            {
+                s_xess_guard_logged = false;
+            }
+            // Drain GPU 1 cleanly on first XeSS enable, live quality change, or disable so g_out_tex is never touched in-flight!
+            static bool s_xess_was_active = false;
+            const bool need_xess_drain = (allow_xess && (!s_xess_was_active || mgpu::xess_g1::needs_reinit(nw, vw, vh, nfmt))) ||
+                                         (!allow_xess && s_xess_was_active);
+            if (need_xess_drain && queue != nullptr && fence != nullptr && event != nullptr)
+            {
+                ++fence_value;
+                if (SUCCEEDED(queue->Signal(fence, fence_value)))
+                {
+                    fence->SetEventOnCompletion(fence_value, event);
+                    WaitForSingleObject(event, 2000);
+                }
+                std::lock_guard<std::mutex> lk(S.cs);
+                S.fence_value = fence_value;
+            }
+            ID3D12Resource *xess_res = nullptr;
+            DXGI_FORMAT xess_fmt = DXGI_FORMAT_UNKNOWN;
+            const bool used_xess = allow_xess &&
+                mgpu::xess_g1::execute(dev, cl, nsrc, nrest, nw, nh, vw, vh, nfmt, xess_res, xess_fmt);
+            s_xess_was_active = used_xess;
+
+            ID3D12Resource *blit_src = used_xess ? xess_res : nsrc;
+            DXGI_FORMAT     blit_fmt = used_xess ? xess_fmt : nfmt;
+            UINT            blit_sw  = used_xess ? vw       : nw;
+            UINT            blit_sh  = used_xess ? vh       : nh;
+
+            D3D12_RESOURCE_BARRIER nb{};
+            nb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            nb.Transition.pResource = nsrc;
+            nb.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            nb.Transition.StateBefore = nrest;
+            nb.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            if (!used_xess && nrest != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+                cl->ResourceBarrier(1, &nb);
+
+            const UINT srv_inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            D3D12_CPU_DESCRIPTOR_HANDLE cpu_h = blit_heap->GetCPUDescriptorHandleForHeapStart();
+            cpu_h.ptr += (SIZE_T)(slot * 8u) * (SIZE_T)srv_inc;
+            D3D12_GPU_DESCRIPTOR_HANDLE gpu_h = blit_heap->GetGPUDescriptorHandleForHeapStart();
+            gpu_h.ptr += (UINT64)(slot * 8u) * (UINT64)srv_inc;
+            D3D12_SHADER_RESOURCE_VIEW_DESC srvd{};
+            srvd.Format = blit_fmt;
+            srvd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            srvd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srvd.Texture2D.MipLevels = 1;
+            dev->CreateShaderResourceView(blit_src, &srvd, cpu_h);
+
+            // Bind per-frame depth SRV at t1 for Depth-Aware Gun/Viewmodel Exclusion in FrameWarp!
+            D3D12_CPU_DESCRIPTOR_HANDLE cpu_d = cpu_h;
+            cpu_d.ptr += (SIZE_T)srv_inc;
+            UINT depth_mode = 0u;
+            ID3D12Resource *dp_res = t_fg_dp;
+            D3D12_SHADER_RESOURCE_VIEW_DESC dsrv{};
+            dsrv.Format = DXGI_FORMAT_R32_FLOAT;
+            dsrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            dsrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            dsrv.Texture2D.MipLevels = 1;
+            if (dp_res != nullptr)
+            {
+                const DXGI_FORMAT raw_df = dp_res->GetDesc().Format;
+                DXGI_FORMAT vf = DXGI_FORMAT_UNKNOWN;
+                switch (raw_df)
+                {
+                case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_D32_FLOAT: case DXGI_FORMAT_R32_TYPELESS:
+                    vf = DXGI_FORMAT_R32_FLOAT; break;
+                case DXGI_FORMAT_R24_UNORM_X8_TYPELESS: case DXGI_FORMAT_D24_UNORM_S8_UINT: case DXGI_FORMAT_R24G8_TYPELESS:
+                    vf = DXGI_FORMAT_R24_UNORM_X8_TYPELESS; break;
+                case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS: case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: case DXGI_FORMAT_R32G8X24_TYPELESS:
+                    vf = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS; break;
+                case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_D16_UNORM: case DXGI_FORMAT_R16_TYPELESS:
+                    vf = DXGI_FORMAT_R16_UNORM; break;
+                default: break;
+                }
+                if (vf != DXGI_FORMAT_UNKNOWN)
+                {
+                    dsrv.Format = vf;
+                    dev->CreateShaderResourceView(dp_res, &dsrv, cpu_d);
+                    depth_mode = t_fg_dp_inv ? 2u : 1u;
+                }
+                else
+                {
+                    dev->CreateShaderResourceView(nullptr, &dsrv, cpu_d);
+                }
+            }
+            else
+            {
+                dev->CreateShaderResourceView(nullptr, &dsrv, cpu_d);
+            }
+
+            // v0.9.3: Bind per-set race-free persistent static-HUD mask at t2 and Reflex-2 Temporal BG Cache at t3!
+            // Owned exclusively by this retired set_t (finished on s.nq before handoff, locked until S.queue fence retires) -> ZERO cross-queue UAV/PSR race!
+            D3D12_CPU_DESCRIPTOR_HANDLE cpu_hud = cpu_d;
+            cpu_hud.ptr += (SIZE_T)srv_inc;
+            ID3D12Resource *hud_res = (mgpu::fgfsr::hud_guard() > 0.01f) ? t_fg_hud : nullptr;
+            D3D12_SHADER_RESOURCE_VIEW_DESC hsrv{};
+            hsrv.Format = DXGI_FORMAT_R16_FLOAT;
+            hsrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            hsrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            hsrv.Texture2D.MipLevels = 1;
+            dev->CreateShaderResourceView(hud_res, &hsrv, cpu_hud);
+            D3D12_CPU_DESCRIPTOR_HANDLE cpu_bg = cpu_hud;
+            cpu_bg.ptr += (SIZE_T)srv_inc;
+            ID3D12Resource *bg_res = mgpu::fgfsr::temporal_cache() ? t_fg_bg : nullptr;
+            D3D12_SHADER_RESOURCE_VIEW_DESC bgsrv{};
+            bgsrv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            bgsrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            bgsrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            bgsrv.Texture2D.MipLevels = 1;
+            dev->CreateShaderResourceView(bg_res, &bgsrv, cpu_bg);
+            const UINT hud_mode = ((hud_res != nullptr) ? 1u : 0u) | ((bg_res != nullptr) ? 2u : 0u);
+
+            // Stage 3: Absolute Final Pass — Reflex-2 Late-Latched FrameWarp + 4-Frame Camera-Yaw Border History -> Backbuffer RTV
+            mgpu::twarp::warp_pose_out wp{};
+            mgpu::twarp::consume_warp_pose((float)vw, (float)vh, wp);
+            const float warp_du = wp.du, warp_dv = wp.dv;
+
+            UINT hist_mask = 0u;
+            float h_du[state::WARP_HIST_N] = {};
+            float h_dv[state::WARP_HIST_N] = {};
+            ID3D12Resource *hist_bind[state::WARP_HIST_N] = {};
+
+            if (mgpu::twarp::warp_active_now() && wp.pose_valid && !used_xess && blit_sw == nw && blit_sh == nh)
+            {
+                LARGE_INTEGER wh_now{}, wh_fq{};
+                QueryPerformanceCounter(&wh_now);
+                QueryPerformanceFrequency(&wh_fq);
+                const bool wh_mismatch = (S.warp_hist[0] == nullptr || S.warp_hist_w != nw ||
+                                          S.warp_hist_h != nh || S.warp_hist_fmt != blit_fmt);
+                if (wh_mismatch)
+                {
+                    if (S.warp_hist[0] != nullptr && queue != nullptr && fence != nullptr && event != nullptr)
+                    {
+                        ++fence_value;
+                        if (SUCCEEDED(queue->Signal(fence, fence_value)))
+                        {
+                            fence->SetEventOnCompletion(fence_value, event);
+                            WaitForSingleObject(event, 2000);
+                        }
+                        std::lock_guard<std::mutex> lk(S.cs);
+                        S.fence_value = fence_value;
+                    }
+                    bool alloc_ok = true;
+                    D3D12_HEAP_PROPERTIES hp{};
+                    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+                    D3D12_RESOURCE_DESC rd{};
+                    rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                    rd.Width = nw; rd.Height = nh;
+                    rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+                    rd.Format = blit_fmt;
+                    rd.SampleDesc.Count = 1;
+                    rd.Flags = D3D12_RESOURCE_FLAG_NONE;
+                    for (unsigned hi = 0u; hi < state::WARP_HIST_N; ++hi)
+                    {
+                        if (S.warp_hist[hi] != nullptr) { S.warp_hist[hi]->Release(); S.warp_hist[hi] = nullptr; }
+                        S.warp_hist_valid[hi] = false;
+                        if (alloc_ok && FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                                                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                                                            nullptr, IID_PPV_ARGS(&S.warp_hist[hi]))))
+                        {
+                            alloc_ok = false;
+                        }
+                    }
+                    if (alloc_ok)
+                    {
+                        S.warp_hist_w = nw; S.warp_hist_h = nh; S.warp_hist_fmt = blit_fmt;
+                        S.warp_hist_wr = 0u; S.warp_hist_last_fid = 0ull; S.warp_hist_captures = 0ull;
+                    }
+                    else
+                    {
+                        for (unsigned hi = 0u; hi < state::WARP_HIST_N; ++hi)
+                            if (S.warp_hist[hi] != nullptr) { S.warp_hist[hi]->Release(); S.warp_hist[hi] = nullptr; }
+                        S.warp_hist_w = 0u; S.warp_hist_h = 0u; S.warp_hist_fmt = DXGI_FORMAT_UNKNOWN;
+                    }
+                }
+                if (S.warp_hist[0] != nullptr && wh_fq.QuadPart > 0)
+                {
+                    const double d_jump = std::hypot((double)(wp.pose_u - S.warp_hist_last_u), (double)(wp.pose_v - S.warp_hist_last_v));
+                    if (S.warp_hist_captures > 0ull && d_jump > 0.45)
+                    {
+                        for (unsigned hi = 0u; hi < state::WARP_HIST_N; ++hi) S.warp_hist_valid[hi] = false;
+                        S.warp_hist_captures = 0ull;
+                    }
+                    // Capture angular-diverse REAL frames into GPU 1 ring (0.04 ms VRAM-local CopyResource)
+                    if (wp.frame_id != 0ull && wp.frame_id != S.warp_hist_last_fid && wp.phase_t >= 0.99f &&
+                        nrest == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+                    {
+                        const unsigned prev_idx = (S.warp_hist_wr + state::WARP_HIST_N - 1u) % state::WARP_HIST_N;
+                        const double since_ms = S.warp_hist_valid[prev_idx]
+                            ? (1000.0 * (double)(wh_now.QuadPart - S.warp_hist_qpc[prev_idx].QuadPart) / (double)wh_fq.QuadPart)
+                            : 9999.0;
+                        if (S.warp_hist_captures == 0ull || d_jump >= 0.015 || since_ms > 250.0)
+                        {
+                            const unsigned wr = S.warp_hist_wr;
+                            D3D12_RESOURCE_BARRIER cb[2] = {};
+                            cb[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                            cb[0].Transition.pResource = blit_src;
+                            cb[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                            cb[0].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                            cb[0].Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                            cb[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                            cb[1].Transition.pResource = S.warp_hist[wr];
+                            cb[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                            cb[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                            cb[1].Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_DEST;
+                            cl->ResourceBarrier(2, cb);
+                            cl->CopyResource(S.warp_hist[wr], blit_src);
+                            cb[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                            cb[0].Transition.StateAfter  = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                            cb[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                            cb[1].Transition.StateAfter  = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                            cl->ResourceBarrier(2, cb);
+
+                            S.warp_hist_u[wr] = wp.pose_u;
+                            S.warp_hist_v[wr] = wp.pose_v;
+                            S.warp_hist_qpc[wr] = wh_now;
+                            S.warp_hist_valid[wr] = true;
+                            S.warp_hist_wr = (wr + 1u) % state::WARP_HIST_N;
+                            S.warp_hist_last_fid = wp.frame_id;
+                            S.warp_hist_last_u = wp.pose_u;
+                            S.warp_hist_last_v = wp.pose_v;
+                            ++S.warp_hist_captures;
+                            if (!S.warp_hist_logged)
+                            {
+                                S.warp_hist_logged = true;
+                                char hl[240];
+                                snprintf(hl, sizeof hl,
+                                         "[MGPU][REFLEX2] Temporal Border History ACTIVE (4x %ux%u GPU1 ring, ~32 MB VRAM) -> real historical world pixels fill FrameWarp OOB borders!",
+                                         nw, nh);
+                                mgpu::diag::info(hl);
+                            }
+                        }
+                    }
+                    // Bind newest-to-oldest distinct historical angles at t4..t7
+                    unsigned out_i = 0u;
+                    for (unsigned step = 0u; step < state::WARP_HIST_N && out_i < state::WARP_HIST_N; ++step)
+                    {
+                        const unsigned idx = (S.warp_hist_wr + state::WARP_HIST_N - 1u - step) % state::WARP_HIST_N;
+                        if (!S.warp_hist_valid[idx] || S.warp_hist[idx] == nullptr) continue;
+                        const double age_s = (double)(wh_now.QuadPart - S.warp_hist_qpc[idx].QuadPart) / (double)wh_fq.QuadPart;
+                        const float du = wp.pose_u - S.warp_hist_u[idx];
+                        const float dv = wp.pose_v - S.warp_hist_v[idx];
+                        const double dist = std::hypot((double)du, (double)dv);
+                        if (age_s >= 0.0 && age_s < 2.5 && dist >= 0.004 && dist <= 0.45)
+                        {
+                            hist_bind[out_i] = S.warp_hist[idx];
+                            h_du[out_i] = du;
+                            h_dv[out_i] = dv;
+                            hist_mask |= (1u << out_i);
+                            ++out_i;
+                        }
+                    }
+                }
+            }
+            D3D12_SHADER_RESOURCE_VIEW_DESC hist_srv{};
+            hist_srv.Format = blit_fmt;
+            hist_srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            hist_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            hist_srv.Texture2D.MipLevels = 1;
+            D3D12_CPU_DESCRIPTOR_HANDLE cpu_hist = cpu_bg;
+            for (unsigned hi = 0u; hi < state::WARP_HIST_N; ++hi)
+            {
+                cpu_hist.ptr += (SIZE_T)srv_inc;
+                dev->CreateShaderResourceView(hist_bind[hi], &hist_srv, cpu_hist);
+            }
+
+            D3D12_VIEWPORT vp{ (float)vx, (float)vy, (float)vw, (float)vh, 0.0f, 1.0f };
+            D3D12_RECT screct{ (LONG)vx, (LONG)vy, (LONG)(vx + vw), (LONG)(vy + vh) };
+            cl->RSSetViewports(1, &vp);
+            cl->RSSetScissorRects(1, &screct);
+            cl->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+            ID3D12DescriptorHeap *heaps[1] = { blit_heap };
+            cl->SetDescriptorHeaps(1, heaps);
+            cl->SetGraphicsRootSignature(blit_rs);
+            cl->SetPipelineState(blit_pso);
+            cl->SetGraphicsRootDescriptorTable(0, gpu_h);
+            UINT os_u8 = (UINT)(mgpu::twarp::warp_active_overscan() * 10000.0f + 0.5f);
+            if (os_u8 > 400u) os_u8 = 400u;
+            const UINT hud_mode_packed = hud_mode | (os_u8 << 8u);
+            const bool is_pq10_out = (bbfmt == DXGI_FORMAT_R10G10B10A2_UNORM);
+            const UINT hdr_mode = scrgb_to_pq10 ? 1u : (is_pq10_out ? 2u : 0u);
+            struct {
+                UINT sw, sh; float dw, dh, du, dv, rcas; UINT filt; float clar; UINT dmode, hmode, hudm;
+                UINT hmask, p0, p1, p2;
+                float hdu0, hdv0, hdu1, hdv1, hdu2, hdv2, hdu3, hdv3;
+            } bc{
+                blit_sw, blit_sh, (float)vw, (float)vh, warp_du, warp_dv,
+                mgpu::twarp::rcas_sharpness(), (UINT)mgpu::twarp::upscale_filter(), mgpu::twarp::clarity(), depth_mode, hdr_mode, hud_mode_packed,
+                hist_mask, 0u, 0u, 0u,
+                h_du[0], h_dv[0], h_du[1], h_dv[1], h_du[2], h_dv[2], h_du[3], h_dv[3]
+            };
+            cl->SetGraphicsRoot32BitConstants(1, 24, &bc, 0);
+            cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            cl->DrawInstanced(3u, 1u, 0u, 0u);
+            if (uw_tm) {
+                QueryPerformanceCounter(&uw_q1);
+                tw_uw_ms = (uw_qf.QuadPart > 0) ? (1000.0 * double(uw_q1.QuadPart - uw_q0.QuadPart) / double(uw_qf.QuadPart)) : 0.0;
+            }
+
+            if (used_xess)
+            {
+                mgpu::xess_g1::post_blit(cl);
+            }
+            else if (nrest != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+            {
+                nb.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                nb.Transition.StateAfter = nrest;
+                cl->ResourceBarrier(1, &nb);
+            }
+
+            barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+            cl->ResourceBarrier(1, &barrier);
+
+            bool say_u = false;
+            {
+                std::lock_guard<std::mutex> lk(S.cs);
+                if (!S.neural_shown) { S.neural_shown = true; say_u = true; }
+            }
+            if (say_u)
+            {
+                dcomp_root_on_first_neural_frame();
+                if (mgpu::strace::on()) mgpu::strace::note_first_neural_frame(g_dcomp_rooted.load(std::memory_order_relaxed));
+                snprintf(line, sizeof line,
+                         "[MGPU][UPSCALE] active: %s %ux%u -> %ux%u (viewport %ux%u at %u,%u, src_fmt=%d -> bb_fmt=%d%s)",
+                         used_xess ? "Intel XeSS 2.0 DP4a + Late FrameWarp"
+                                   : (mgpu::twarp::upscale_filter() == 1 ? "Sharp Lanczos-3 16-tap + Late FrameWarp"
+                                                                         : "AMD FSR 1.0 EASU 12-tap + Late FrameWarp"),
+                         nw, nh, bw, bh, vw, vh, vx, vy, (int)nfmt, (int)bbfmt,
+                         scrgb_to_pq10 ? " [HDR10 ST.2084 PQ10]" : "");
+                mgpu::diag::info(line);
+            }
+        }
+        else
+        {
         const UINT cw = (nw < bw) ? nw : bw;
         const UINT ch = (nh < bh) ? nh : bh;
         const UINT left = (nw - cw) / 2u;
@@ -2135,25 +3523,8 @@ bool present_frame(float r, float g, float b)
         // undefined pixels (BB1: only then).
         barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
         barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-        // R108 / V26. The border behind a crop smaller than the backbuffer.
-        // This used to be the cycling colour, so a crop sat inside a band of
-        // saturated hue that changed every frame and read as a fault. Same
-        // dark neutral the idle screen uses, so the two never disagree.
-        const float color_pre[4] = { 0.030f, 0.032f, 0.035f, 1.0f };
-        // ---- BB1: CLEAR ONLY WHAT THE PICTURE WILL NOT COVER ----
-        //
-        // This ran on every frame, so every frame's back buffer spent a moment
-        // holding this colour. A full-size copy overwrites all of it, and on a
-        // screen caught reading a buffer mid-write (see BufferCount) that moment
-        // was a dark horizontal band with frame generation on.
-        //
-        // PresentRaceProbe=1 is the instrument that showed it, kept because it
-        // needs no special build: magenta instead of the colour above, every
-        // frame, so any such read shows as a magenta band. Diagnostic only.
-        static const bool race_probe = ui_ini_read("PresentRaceProbe", 0) == 1;
         if (race_probe)
         {
-            const float color_probe[4] = { 1.0f, 0.0f, 1.0f, 1.0f };
             cl->ClearRenderTargetView(rtv, color_probe, 0, nullptr);
         }
         else if (cw != bw || ch != bh)
@@ -2166,26 +3537,9 @@ bool present_frame(float r, float g, float b)
         nb.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         nb.Transition.StateBefore = nrest;
         nb.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-        // R346 (Knownmind, 2026-11-03, "defect 1"): a source that already rests in COPY_SOURCE must not get a
-        // COPY_SOURCE -> COPY_SOURCE transition - D3D12 rejects it at Close() (E_INVALIDARG, device fine) and the
-        // present loop stopped, reading like a hang. No present source of this tree rests there today (UAV,
-        // tex_in_rest, R341's UAV / NPSR), so this guard changes no shipped frame; it stops the next source that does.
         if (nrest != D3D12_RESOURCE_STATE_COPY_SOURCE)
             cl->ResourceBarrier(1, &nb);
 
-        // P7.4. SPLIT. The left half is the INPUT, the right half is the
-        // OUTPUT, and they are the SAME FRAME - not two captures aligned after
-        // the fact, which is the thing that cannot be done in a game at all.
-        // Both textures are the same size and format by construction, so the
-        // seam falls on the same column of the same picture and every pixel
-        // either side is at its true position: this is a split, not a blend
-        // and not a resample.
-        D3D12_RESOURCE_STATES lrest = D3D12_RESOURCE_STATE_COPY_DEST;
-        float spos = 0.5f;
-        ID3D12Resource *lsrc = stream_present_split_left(lrest, spos);
-        // P7.5: the seam column, from the live position. Clamped one pixel in
-        // from each edge so that a seam pushed all the way over never produces
-        // a zero-width CopyTextureRegion, which is invalid rather than empty.
         UINT halfw = cw;
         if (lsrc != nullptr)
         {
@@ -2299,6 +3653,7 @@ bool present_frame(float r, float g, float b)
                      nw, nh, cw, ch);
             mgpu::diag::info(line);
         }
+        }
     }
     else
     {
@@ -2377,6 +3732,68 @@ bool present_frame(float r, float g, float b)
         cl->ResourceBarrier(1, &barrier);
     }
 
+    // v0.9.3: Race-free single-queue update of ReShade2 DEPTH / TEXMOTIONVECTORS metadata on S.queue!
+    // s.nq NEVER transitions g_meta_depth/g_meta_mvec while FrameGen is active -> eliminates cross-queue
+    // COPY_DEST vs PIXEL_SHADER_RESOURCE Pascal MMU/TDR collision (nvlddmkm Event ID 153) with MartysMods_LAUNCHPAD/MXAO!
+    if (t_fg_dp != nullptr || t_fg_mv != nullptr)
+    {
+        ID3D12Resource *md = nullptr;
+        ID3D12Resource *mm = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(g_meta_mtx);
+            md = g_meta_depth;
+            mm = g_meta_mvec;
+        }
+        const D3D12_RESOURCE_STATES meta_sr =
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        auto copy_meta_same = [&](ID3D12Resource *src_r, ID3D12Resource *dst_r)
+        {
+            if (src_r == nullptr || dst_r == nullptr) return;
+            const D3D12_RESOURCE_DESC sd = src_r->GetDesc();
+            const D3D12_RESOURCE_DESC dd = dst_r->GetDesc();
+            if (sd.Width != dd.Width || sd.Height != dd.Height || sd.Format != dd.Format) return;
+            D3D12_RESOURCE_BARRIER b[2] = {};
+            b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b[0].Transition.pResource = src_r; b[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+            b[0].Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b[1].Transition.pResource = dst_r; b[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            b[1].Transition.StateBefore = meta_sr;
+            b[1].Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_DEST;
+            cl->ResourceBarrier(2, b);
+            cl->CopyResource(dst_r, src_r);
+            b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            b[0].Transition.StateAfter  = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+            b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+            b[1].Transition.StateAfter  = meta_sr;
+            cl->ResourceBarrier(2, b);
+        };
+        copy_meta_same(t_fg_dp, md);
+        copy_meta_same(t_fg_mv, mm);
+    }
+
+    snap_record_if_req(dev, cl, backbuffer[index]);
+
+    // v1.3.0: Intel XeSS-FG 3.0.2 (Engine 3) — runs sequentially on S.queue (safe with XeSS-SR 3.0.2!).
+    bool xefg_prepped = false;
+    if (mgpu::fg_xess3::available())
+    {
+        float mv_sx = 1.0f, mv_sy = 1.0f;
+        mgpu::fg::current_mv_scale(mv_sx, mv_sy);
+        const bool want_xefg = (nsrc != nullptr) && mgpu::fg::xess3_want_enable();
+        xefg_prepped = mgpu::fg_xess3::prepare_present(
+            dev, cl,
+            t_fg_mv, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+            t_fg_dp, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+            t_fg_dp_inv,
+            mv_sx, mv_sy,
+            want_xefg,
+            false,
+            16.6f);
+    }
+
     hr = cl->Close();
     if (FAILED(hr))
         return fail("Close", static_cast<unsigned>(hr));
@@ -2392,6 +3809,7 @@ bool present_frame(float r, float g, float b)
     if (FAILED(hr))
         return fail("Signal", static_cast<unsigned>(hr));
     t_present_fv = fence_value;   // R341: what the pacing thread's set retires against
+    snap_finish_if_armed(fence, fence_value, event);
 
     // ---- L5: THE PRESENT INTERVAL IS A LATENCY DECISION, NOT A STYLE ONE ----
     //
@@ -2413,10 +3831,25 @@ bool present_frame(float r, float g, float b)
     // followed by a Present (the object is signalled once per freed slot; a wait with no Present after it would
     // cost the next one its 100 ms). It runs on THIS thread - the bridge thread or the FG pacing thread - with
     // no lock held, and never on a game thread.
-    if (mgpu::pwait::on()) mgpu::pwait::before_present();
-    const UINT pi_interval = (g_present_vsync.load(std::memory_order_relaxed) != 0u) ? 1u : 0u;
+    // Never spin uncapped on the idle/unarmed screen (nsrc == nullptr).
+    const UINT pi_interval =
+        (nsrc == nullptr || g_present_vsync.load(std::memory_order_relaxed) != 0u) ? 1u : 0u;
+    if (!pwait_done && pi_interval != 0u && mgpu::pwait::on()) mgpu::pwait::before_present();
+    // v1.0.0: Only call pace_vrr_before_present() here if not already pre-paced before consume_warp_pose()!
+    if (!vrr_paced && nsrc != nullptr && !(pi_interval != 0u && mgpu::twarp::warp_active_now()))
+        mgpu::twarp::pace_vrr_before_present();
     const double r313_p0 = mgpu::strace::now_ms();   // R313: 0.0 when off
+    LARGE_INTEGER tw_q0{}, tw_q1{}, tw_qf{};
+    const bool tw_on = mgpu::twarp::telemetry_enabled();
+    if (tw_on) { QueryPerformanceFrequency(&tw_qf); QueryPerformanceCounter(&tw_q0); }
+    mgpu::fg_xess3::before_present(xefg_prepped);
     hr = sc->Present(pi_interval, 0);
+    const unsigned xefg_pres_n = mgpu::fg_xess3::after_present(xefg_prepped);
+    if (tw_on) {
+        QueryPerformanceCounter(&tw_q1);
+        const double pres_ms = (tw_qf.QuadPart > 0) ? (1000.0 * double(tw_q1.QuadPart - tw_q0.QuadPart) / double(tw_qf.QuadPart)) : 0.0;
+        mgpu::twarp::record_frame(tw_uw_ms, pres_ms, nsrc != nullptr, xefg_pres_n);
+    }
     if (mgpu::strace::on()) mgpu::strace::note_bridge_present((unsigned)hr, mgpu::strace::now_ms() - r313_p0);   // R313
     if (FAILED(hr))
         return fail("Present", static_cast<unsigned>(hr));
@@ -2501,6 +3934,8 @@ bool has_present_chain()
 namespace r309 { namespace r311c { void stop_thread(); } }   // R311c: defined with the rest of r309 below
 void shutdown()
 {
+    mgpu::xess_g1::shutdown();
+    mgpu::twarp::shutdown();
     auto &S = st();
     r309::r311c::stop_thread();   // R311c: the probe thread, if it was ever started
 
@@ -2517,11 +3952,32 @@ void shutdown()
     ID3D12Fence *fence = nullptr;
     HANDLE event = nullptr;
     UINT64 fence_value = 0;
+    ID3D12RootSignature *blit_rs = nullptr;
+    ID3D12PipelineState *blit_pso = nullptr;
+    ID3D12DescriptorHeap *blit_srv_heap = nullptr;
+    ID3D12Resource *warp_hist[state::WARP_HIST_N] = {};
     {
         std::lock_guard<std::mutex> lk(S.cs);
         queue = S.queue;
         sc = S.swapchain;
         heap = S.rtv_heap;
+        blit_rs = S.blit_rs;
+        blit_pso = S.blit_pso;
+        blit_srv_heap = S.blit_srv_heap;
+        S.blit_rs = nullptr;
+        S.blit_pso = nullptr;
+        S.blit_pso_fmt = DXGI_FORMAT_UNKNOWN;
+        S.blit_srv_heap = nullptr;
+        S.blit_init_failed = false;
+        for (unsigned i = 0; i < state::WARP_HIST_N; ++i)
+        {
+            warp_hist[i] = S.warp_hist[i];
+            S.warp_hist[i] = nullptr;
+            S.warp_hist_valid[i] = false;
+        }
+        S.warp_hist_w = 0u; S.warp_hist_h = 0u; S.warp_hist_fmt = DXGI_FORMAT_UNKNOWN;
+        S.warp_hist_wr = 0u; S.warp_hist_last_fid = 0ull; S.warp_hist_captures = 0ull;
+        S.warp_hist_logged = false;
         for (unsigned i = 0; i < state::MAX_BACKBUFFERS; ++i)   // BB1
             backbuffer[i] = S.backbuffer[i];
         for (unsigned i = 0; i < state::PRESENT_SLOTS; ++i)
@@ -2591,8 +4047,14 @@ void shutdown()
         for (unsigned i = state::MAX_BACKBUFFERS; i-- > 0u; )   // BB1
             if (backbuffer[i] != nullptr)
                 backbuffer[i]->Release();
+        for (unsigned i = 0; i < state::WARP_HIST_N; ++i)
+            if (warp_hist[i] != nullptr) warp_hist[i]->Release();
+        if (blit_pso != nullptr) blit_pso->Release();
+        if (blit_rs  != nullptr) blit_rs->Release();
+        if (blit_srv_heap != nullptr) blit_srv_heap->Release();
         heap->Release();
         sc->Release();
+        mgpu::fg_xess3::shutdown(); // v1.3.0: MUST run strictly AFTER sc->Release() and BEFORE queue->Release()!
         mgpu::pwait::release();   // R375: the chain is gone; closes the waitable object if there was one (PresentLatency1 absent: two stores)
         queue->Release();
         mgpu::diag::info("[MGPU][T5] present chain released (GPU drained, reverse creation order)");
@@ -9856,6 +11318,8 @@ namespace
         // control rather than the default: the pace of the consumer with and
         // without NR is the comparison that answers whether it keeps up.
         bool neural = true;
+        bool passthrough = false;
+        bool bind_meta = false;
         bool nr_tried = false, nr_ok = false;
         // ---- V43: THE RECOVERY LAUNCH ----
         //
@@ -10403,6 +11867,7 @@ namespace
         // and no other.
         std::atomic<unsigned long long> mvec_lock_skips{0};
         std::atomic<unsigned long long> mvec_size_rejects{0};
+        std::atomic<unsigned>           mvec_consec_size_rejects{0};
 
         // ---- R169: WHY THE VELOCITY LANE WENT QUIET, WITH BOTH GEOMETRIES ----
         //
@@ -10492,6 +11957,12 @@ namespace
         unsigned sc_res_n = 0u;
         bool r336_fired = false;                     // the bound armed this session on the zero field
         bool r336_probe_said = false;                // the late-DLSS line printed once
+        // Phase 1 (Briedis PhD): Dynamic late 3D engine MVec hot-attach when SLTags/NGX delivers MVs after menu fallback or wrong menu resolution!
+        unsigned mvec_hot_rearms = 0u;
+        std::atomic<bool> mvec_hot_pending{false};
+        std::atomic<unsigned long long> mvec_rej_handle{0};
+        unsigned long long mvec_hot_last_h = 0;
+        unsigned mvec_hot_stable = 0;
         unsigned long long mvec_hold_said = 0;    // R236: the hold reports every 600 held frames
         bool   mvec_arm_logged = false;
         // ---- R99: the arm waits for the probe to STOP CHANGING ITS MIND ----
@@ -10650,6 +12121,8 @@ namespace
         // conditionally like tex_in, because 5.76 MB on a 16 GB card is not
         // worth a mode-dependent allocation path that can only ever be wrong.
         ID3D12Resource *tex_depth[2] = {};
+        ID3D12Resource *tex_depth_meta = nullptr;
+        ID3D12Resource *tex_mvec_meta = nullptr;
 
         // Producer to consumer, same process, under the same mutex. The SEAL
         // remains the authority - it is what crosses the adapter - and the
@@ -10749,6 +12222,7 @@ namespace
         bool  depth_hold_saw_depth = false;                 // depth arrived once: this arm never falls back
         bool  depth_hold_wait_said = false;                 // the "stays held" line, once per arm
         bool  depth_fell_back = false;                      // this arm runs without depth
+        unsigned long long mvec_hold_first_ms = 0ull;       // v1.1.8: fast ',' interactive MVec hold timer
         bool  mvec_in_read = false;
         unsigned long long mvec_fills = 0;
 
@@ -12162,6 +13636,11 @@ namespace {
         s.mvec_cpu = nullptr;
         if (s.mvec_up  != nullptr) { s.mvec_up->Release();  s.mvec_up = nullptr; }
         if (s.tex_mvec != nullptr) { s.tex_mvec->Release(); s.tex_mvec = nullptr; }
+        meta_publish(nullptr, 0u, nullptr, 0u);
+        if (s.tex_mvec_meta  != nullptr) { s.tex_mvec_meta->Release();  s.tex_mvec_meta  = nullptr; }
+        if (s.tex_depth_meta != nullptr) { s.tex_depth_meta->Release(); s.tex_depth_meta = nullptr; }
+        s.passthrough = false;
+        s.bind_meta = false;
         // R78: the mode-3 pair, released the same way tex_depth is.
         for (unsigned mi = 0; mi < 2; ++mi)
             if (s.tex_mvec_r[mi] != nullptr)
@@ -12338,6 +13817,11 @@ namespace {
         }
         mgpu::latsplit::release();   // R402: stops its two watcher threads (they wait on the stage / produced fences)
         mgpu::stage::release();   // R333: drains the GPU 0 copy queue that writes gxfer, before gxfer goes
+        mgpu::twarp::reset_frame_stamps();   // v0.9.6: clear old frame-ID ring across ResizeBuffers / hot-rearm
+        s.last_seen = 0; s.skip_next_gap = false;
+        s.seen_fence_val = 0; s.seen_fence_at = 0;
+        s.reordered = 0; s.dropped = 0;
+        s.logged_reord = 0; s.logged_drop = 0; s.logged_stale = 0;
         if (s.gxfer != nullptr) { s.gxfer->Release(); s.gxfer = nullptr; }
         if (s.gheap != nullptr) { s.gheap->Release(); s.gheap = nullptr; }
         if (s.gshare!= nullptr) { CloseHandle(s.gshare); s.gshare = nullptr; }
@@ -14609,6 +16093,100 @@ namespace
         s.nl->Dispatch((s.width + 7u) / 8u, (s.height + 7u) / 8u, 1u);
     }
 
+    bool stream_passthrough_create(stream_state &s, ID3D12Device *ndev)
+    {
+        char line[600];
+        const DXGI_FORMAT nrfmt = nr_linear_format(s.format);
+        const bool srgb_in = ini_read_srgb_input();
+        const DXGI_FORMAT infmt = srgb_in ? s.format : nrfmt;
+        s.tex_in_rest = s.copy_queue ? D3D12_RESOURCE_STATE_COMMON
+                                     : D3D12_RESOURCE_STATE_COPY_DEST;
+        HRESULT h = make_tex(ndev, s.width, s.height, infmt,
+                             D3D12_RESOURCE_FLAG_NONE,
+                             s.tex_in_rest, &s.tex_in[0]);
+        if (SUCCEEDED(h) && s.copy_queue)
+            h = make_tex(ndev, s.width, s.height, infmt,
+                         D3D12_RESOURCE_FLAG_NONE,
+                         s.tex_in_rest, &s.tex_in[1]);
+        if (SUCCEEDED(h)) s.tex_in_show = s.tex_in[0];
+        if (SUCCEEDED(h))
+            h = make_tex(ndev, s.width, s.height, nrfmt,
+                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &s.tex_out);
+        if (SUCCEEDED(h))
+            h = make_buf(ndev, 1024, D3D12_HEAP_TYPE_READBACK, &s.nr_read);
+        s.nr_fp.Offset = 0;
+        s.nr_fp.Footprint.Format = srgb_in ? s.format : nrfmt;
+        // v0.7.9: FP16 (fmt=10) is 8 bpp -> 32*8=256 bytes/row fits the 1024-byte s.nr_read legally!
+        // Previously 64*8=512 > RowPitch(256) was an invalid D3D12 CopyTextureRegion on every HDR frame!
+        s.nr_fp.Footprint.Width = (s.nr_fp.Footprint.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 32u : 64u;
+        s.nr_fp.Footprint.Height = 4;
+        s.nr_fp.Footprint.Depth = 1;
+        s.nr_fp.Footprint.RowPitch = 256;
+
+        if (SUCCEEDED(h) && s.depth_mode != 0 && s.depth_w != 0 && s.depth_h != 0)
+        {
+            h = make_tex(ndev, s.depth_w, s.depth_h, (DXGI_FORMAT)s.depth_format,
+                         D3D12_RESOURCE_FLAG_NONE,
+                         D3D12_RESOURCE_STATE_COPY_DEST, &s.tex_depth[0]);
+            if (SUCCEEDED(h))
+                h = make_tex(ndev, s.depth_w, s.depth_h, (DXGI_FORMAT)s.depth_format,
+                             D3D12_RESOURCE_FLAG_NONE,
+                             D3D12_RESOURCE_STATE_COPY_DEST, &s.tex_depth[1]);
+            if (SUCCEEDED(h) && s.bind_meta)
+                h = make_tex(ndev, s.depth_w, s.depth_h, (DXGI_FORMAT)s.depth_format,
+                             D3D12_RESOURCE_FLAG_NONE,
+                             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                             &s.tex_depth_meta);
+        }
+        if (SUCCEEDED(h) && s.mvec_mode == 3 && s.mvec_w != 0 && s.mvec_h != 0)
+        {
+            h = make_tex(ndev, s.mvec_w, s.mvec_h, (DXGI_FORMAT)s.mvec_format,
+                         D3D12_RESOURCE_FLAG_NONE,
+                         D3D12_RESOURCE_STATE_COPY_DEST, &s.tex_mvec_r[0]);
+            if (SUCCEEDED(h))
+                h = make_tex(ndev, s.mvec_w, s.mvec_h, (DXGI_FORMAT)s.mvec_format,
+                             D3D12_RESOURCE_FLAG_NONE,
+                             D3D12_RESOURCE_STATE_COPY_DEST, &s.tex_mvec_r[1]);
+            if (SUCCEEDED(h))
+                h = make_tex(ndev, s.mvec_w, s.mvec_h, (DXGI_FORMAT)s.mvec_format,
+                             D3D12_RESOURCE_FLAG_NONE,
+                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, &s.tex_mvec_keep);
+            s.mvec_keep_f = 0;
+            if (SUCCEEDED(h) && s.bind_meta)
+                h = make_tex(ndev, s.mvec_w, s.mvec_h, (DXGI_FORMAT)s.mvec_format,
+                             D3D12_RESOURCE_FLAG_NONE,
+                             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                             &s.tex_mvec_meta);
+        }
+        if (SUCCEEDED(h))
+        {
+            mgpu::calibrator::override_scale(s.mvec_scale_x, s.mvec_scale_y);
+            mgpu::fg::arm_info fgi;
+            fgi.ndev = ndev; fgi.w = s.width; fgi.h = s.height; fgi.fmt = nrfmt;
+            fgi.mvec_w = s.mvec_w; fgi.mvec_h = s.mvec_h; fgi.depth_w = s.depth_w; fgi.depth_h = s.depth_h;
+            fgi.depth_inverted = s.depth_inverted != 0; fgi.mvec_scale_x = s.mvec_scale_x; fgi.mvec_scale_y = s.mvec_scale_y;
+            (void)mgpu::fg::arm(fgi);
+            if (s.bind_meta)
+                meta_publish(s.tex_depth_meta, s.depth_format, s.tex_mvec_meta, s.mvec_format);
+            s.nr_final = nullptr;
+            snprintf(line, sizeof line,
+                     "[MGPU][PASSTHROUGH] Gpu1Passthrough=1 armed: %ux%u fmt=%d (nrfmt=%d) "
+                     "depth=%ux%u(fmt=%u) mvec=%ux%u(fmt=%u) bind_meta=%d",
+                     s.width, s.height, (int)s.format, (int)nrfmt,
+                     s.depth_w, s.depth_h, s.depth_format,
+                     s.mvec_w, s.mvec_h, s.mvec_format, s.bind_meta ? 1 : 0);
+            mgpu::diag::info(line);
+            return true;
+        }
+        snprintf(line, sizeof line,
+                 "[MGPU][PASSTHROUGH] Gpu1Passthrough resource creation failed hr=0x%08X", (unsigned)h);
+        mgpu::diag::error(line);
+        return false;
+    }
+
     bool stream_nr_create(stream_state &s, ID3D12Device *ndev)
     {
         char line[900];
@@ -15377,6 +16955,7 @@ namespace
         // R341: DLSS Frame Generation on the neural card. Reads FrameGen itself; absent = nothing.
         if (SUCCEEDED(h))
         {
+            mgpu::calibrator::override_scale(s.mvec_scale_x, s.mvec_scale_y);
             mgpu::fg::arm_info fgi;
             fgi.ndev = ndev; fgi.w = s.width; fgi.h = s.height; fgi.fmt = nrfmt;
             fgi.mvec_w = s.mvec_w; fgi.mvec_h = s.mvec_h; fgi.depth_w = s.depth_w; fgi.depth_h = s.depth_h;
@@ -15421,6 +17000,12 @@ namespace
                 h = make_tex(ndev, s.depth_w, s.depth_h, (DXGI_FORMAT)s.depth_format,
                              D3D12_RESOURCE_FLAG_NONE,
                              D3D12_RESOURCE_STATE_COPY_DEST, &s.tex_depth[1]);
+            if (SUCCEEDED(h) && s.bind_meta)
+                h = make_tex(ndev, s.depth_w, s.depth_h, (DXGI_FORMAT)s.depth_format,
+                             D3D12_RESOURCE_FLAG_NONE,
+                             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                             &s.tex_depth_meta);
         }
 
         // ---- R78: the MVec pair, at the GAME'S velocity size and format ----
@@ -15451,7 +17036,15 @@ namespace
                              D3D12_RESOURCE_FLAG_NONE,
                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, &s.tex_mvec_keep);
             s.mvec_keep_f = 0;
+            if (SUCCEEDED(h) && s.bind_meta)
+                h = make_tex(ndev, s.mvec_w, s.mvec_h, (DXGI_FORMAT)s.mvec_format,
+                             D3D12_RESOURCE_FLAG_NONE,
+                             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                             &s.tex_mvec_meta);
         }
+        if (SUCCEEDED(h) && s.bind_meta)
+            meta_publish(s.tex_depth_meta, s.depth_format, s.tex_mvec_meta, s.mvec_format);
 
         // R216: built last, once every texture it reads exists.
         if (SUCCEEDED(h) && s.vr_mode != 0u && !vr_arm(s, ndev, nrfmt))
@@ -15558,7 +17151,7 @@ namespace
         // same bytes per pixel, so the copy itself is unaffected either way.
         s.nr_fp.Footprint.Format = ini_read_srgb_input() ? s.format
                                                          : nr_linear_format(s.format);
-        s.nr_fp.Footprint.Width = 64;
+        s.nr_fp.Footprint.Width = (s.nr_fp.Footprint.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 32u : 64u;
         s.nr_fp.Footprint.Height = 4;
         s.nr_fp.Footprint.Depth = 1;
         s.nr_fp.Footprint.RowPitch = 256;
@@ -15902,7 +17495,27 @@ bool present_resize(UINT src_w, UINT src_h, int mode, DXGI_FORMAT src_fmt)   // 
     // The format the chain must end up in. UNKNOWN from the caller means the
     // seal did not carry one, in which case leave the chain as it is rather
     // than resize it to nothing.
-    const DXGI_FORMAT want_fmt = (src_fmt != DXGI_FORMAT_UNKNOWN) ? src_fmt : cur_fmt;
+    // v0.7.9: When a game renders FP16 scRGB (fmt=10) and GPU 1 upscale shader is active,
+    // keep the DComp swapchain in native 10-bit R10G10B10A2_UNORM + HDR10 ST.2084 PQ Rec.2020
+    // (ColorSpace=12) whenever supported! Half the VRAM/bandwidth, native 10-bit scanout, and
+    // eliminates the Windows 11 DWM / DirectComposition FP16 scRGB black-screen bug on Pascal!
+    DXGI_FORMAT want_fmt = (src_fmt != DXGI_FORMAT_UNKNOWN) ? src_fmt : cur_fmt;
+    bool use_scrgb_pq10 = false;
+    if (want_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT && gpu1_upscale_mode() && !dcomp_overlay_mode() &&
+        ui_ini_read("Gpu1Hdr10Output", 1) != 0)
+    {
+        UINT pq_sup = 0u;
+        if (cur_fmt == DXGI_FORMAT_R10G10B10A2_UNORM &&
+            SUCCEEDED(sc->CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, &pq_sup)) &&
+            (pq_sup & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) != 0u)
+        {
+            want_fmt = DXGI_FORMAT_R10G10B10A2_UNORM;
+            use_scrgb_pq10 = true;
+            mgpu::diag::info("[MGPU][HDR] scRGB FP16 (fmt=10) -> native 10-bit HDR10 ST.2084 PQ Rec.2020 "
+                             "(R10G10B10A2_UNORM, ColorSpace=12) enabled in GPU 1 shader (zero FP16 DComp black screen, half backbuffer VRAM).");
+        }
+    }
+    mgpu::chain::set_scrgb_to_pq10(use_scrgb_pq10);
     const bool fmt_wrong = (want_fmt != cur_fmt);
 
     // In crop there is no geometry to change, so this runs ONLY to correct the
@@ -15937,6 +17550,7 @@ bool present_resize(UINT src_w, UINT src_h, int mode, DXGI_FORMAT src_fmt)   // 
     int  mon_x = 0, mon_y = 0;
     bool mon_ok = false;
     {
+        ensure_pmv2_dpi_thread();
         HMONITOR mh = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         MONITORINFO mi{}; mi.cbSize = sizeof mi;
         if (mh != nullptr && GetMonitorInfoW(mh, &mi) != FALSE)
@@ -15968,7 +17582,15 @@ bool present_resize(UINT src_w, UINT src_h, int mode, DXGI_FORMAT src_fmt)   // 
         win_w = cur_w; win_h = cur_h;
         buf_w = cur_w; buf_h = cur_h;
     }
-    else if (mode == 2) { win_w = mon_w; win_h = mon_h; }
+    else if (mode == 2)
+    {
+        win_w = mon_w; win_h = mon_h;
+        if (gpu1_upscale_mode() && !dcomp_overlay_mode() && mon_w > 0 && mon_h > 0)
+        {
+            buf_w = mon_w;
+            buf_h = mon_h;
+        }
+    }
     else
     {
         win_w = (src_w < mon_w) ? src_w : mon_w;
@@ -16041,8 +17663,46 @@ bool present_resize(UINT src_w, UINT src_h, int mode, DXGI_FORMAT src_fmt)   // 
         style &= ~(WS_OVERLAPPEDWINDOW);
         style |= WS_POPUP;
         SetWindowLongPtrW(hwnd, GWL_STYLE, style);
-        SetWindowPos(hwnd, nullptr, win_x, win_y, (int)win_w, (int)win_h,
-                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        if (mode == 2 && gpu1_upscale_mode() && !dcomp_overlay_mode())
+        {
+            const bool active_now = bridge_output_active();
+            LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if (g_dcomp_device != nullptr)
+                ex |= WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | 0x00200000L;
+            else
+            {
+                // v1.3.2: Non-DComp HWND swapchain (Intel XeSS-FG 3.0 proxy) MUST NOT use
+                // WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP, or DWM hides it -> DXGI_STATUS_OCCLUDED.
+                ex &= ~(WS_EX_LAYERED | 0x00200000L);
+                ex |= WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+            }
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+            UINT swp_flags = SWP_NOACTIVATE | SWP_FRAMECHANGED | (active_now ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
+            SetWindowPos(hwnd, HWND_TOPMOST, win_x, win_y, (int)win_w, (int)win_h, swp_flags);
+            if (active_now)
+            {
+                char umsg[256];
+                snprintf(umsg, sizeof umsg,
+                         "[MGPU][UPSCALE] Gpu1Upscale=1: borderless topmost click-through %ux%u (src %ux%u) fmt=%d at (%d,%d)",
+                         win_w, win_h, src_w, src_h, (int)want_fmt, win_x, win_y);
+                mgpu::diag::info(umsg);
+            }
+            else
+            {
+                ShowWindow(hwnd, SW_HIDE);
+                dcomp_set_visible(false);
+                char umsg[256];
+                snprintf(umsg, sizeof umsg,
+                         "[MGPU][UPSCALE] Standby (BridgeAutoStart=0): GPU-1 fullscreen overlay %ux%u ready & hidden — press [,] to auto-focus & upscale!",
+                         win_w, win_h);
+                mgpu::diag::info(umsg);
+            }
+        }
+        else
+        {
+            SetWindowPos(hwnd, nullptr, win_x, win_y, (int)win_w, (int)win_h,
+                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
         // Client rect is now exactly win_w x win_h: WS_POPUP has no non-client area.
     }
 
@@ -16054,25 +17714,24 @@ bool present_resize(UINT src_w, UINT src_h, int mode, DXGI_FORMAT src_fmt)   // 
     if (SUCCEEDED(rb) && mgpu::pwait::on()) mgpu::pwait::after_resize(sc);
     if (mgpu::strace::on()) { char d[96]; snprintf(d, sizeof d, "%ux%u fmt=%d, %.2f ms", buf_w, buf_h, (int)want_fmt, mgpu::strace::now_ms() - r313_rb0); mgpu::strace::ev(mgpu::strace::R_BT, "ResizeBuffers", d, (unsigned)rb); }
 
+    bool ok = SUCCEEDED(rb);
+    // v0.7.9: Apply the target colour space (HDR10 PQ10 = 12 or scRGB = 1 or sRGB = 0) RIGHT HERE on the
+    // owning bridge thread immediately after ResizeBuffers and BEFORE DirectComposition Commit(), so DWM
+    // binds the final HDR surface metadata cleanly from frame 1 (never mid-flight on the FG pacing thread!).
+    if (ok)
+    {
+        mgpu::fg_xess3::on_format_changed(want_fmt);
+        mgpu::chain::bridge_chain_resized();
+        mgpu::chain::follow_game_colour_space(sc);
+    }
+
     // ---- V69: A COMPOSITION SWAPCHAIN NEEDS A COMMIT AFTER A RESIZE ----
-    //
-    // The tree was committed once, in create_present_chain, against a
-    // swapchain of the size it had then. ResizeBuffers changes that size and
-    // DirectComposition does not learn about it on its own: the visual keeps
-    // the dimensions the compositor last accepted.
-    //
-    // This went unnoticed because the only resize in a normal run is the one
-    // at arm - early, on a tree committed seconds earlier, which is the case
-    // most likely to paper over it. A SECOND resize is what a mid-session
-    // resolution change produces, and that path has never run. Committing here
-    // costs one call on a path that already drained the GPU and rebuilt every
-    // backbuffer.
-    //
-    // Null in mode 0, where there is no tree, so this is a no-op there.
-    if (SUCCEEDED(rb) && g_dcomp_device != nullptr)
+    if (ok && g_dcomp_device != nullptr)
     {
         dcomp_fit_apply(buf_w, buf_h, "present_resize");   // R271: no-op unless DcompFit=1
         IDCompositionDevice *dc = (IDCompositionDevice *)g_dcomp_device;
+        if (g_dcomp_visual != nullptr)
+            (void)((IDCompositionVisual *)g_dcomp_visual)->SetContent(sc);
         const double r313_c0 = mgpu::strace::now_ms();
         const HRESULT ch = dc->Commit();
         HRESULT r313_wait = S_OK;
@@ -16088,8 +17747,6 @@ bool present_resize(UINT src_w, UINT src_h, int mode, DXGI_FORMAT src_fmt)   // 
             mgpu::diag::error(v69);
         }
     }
-    bool ok = SUCCEEDED(rb);
-    if (ok) mgpu::chain::bridge_chain_resized();   // R369: auto decides again on the next present; else no-op
 
     // Re-acquire the backbuffers and rebuild their RTVs.
     if (ok)
@@ -17923,6 +19580,7 @@ bool dcomp_overlay_mode_settled(unsigned timeout_ms)
 // -3 (not read yet) and resolve this to false for the whole run.
 bool dcomp_explicit_off_single_display()
 {
+    if (gpu1_upscale_mode()) return false;
     static std::atomic<int> latched{-1};
     const int seen = latched.load(std::memory_order_relaxed);
     if (seen >= 0) return seen != 0;
@@ -20047,6 +21705,8 @@ void stream_request()
     s.requested = true;
     stream_read_fault(s.fault, sizeof s.fault);
     s.neural = stream_read_neural();
+    s.passthrough = (!s.neural && ini_read_flag("Gpu1Passthrough"));
+    s.bind_meta = ini_read_flag("Gpu1BindMeta");
     s.max_frames = stream_read_frames();
     s.profile = stream_read_profile();
     s.present_mode = ini_read_present_mode();
@@ -21507,52 +23167,113 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
                 depth_handle = 0;
             }
         }
-        if (depth_handle != 0) s.depth_hold_saw_depth = true;
-        if (s.depth_mode != 0 && depth_handle == 0 && s.depth_hold_max_ms != 0ull && !s.depth_hold_saw_depth)
+        unsigned long long arm_depth_handle = depth_handle;
+        bool depth_from_contract_arm = false;
+        DXGI_FORMAT contract_depth_lane_fmt = DXGI_FORMAT_UNKNOWN;
+        if (s.depth_mode != 0 && arm_depth_handle == 0 && mgpu::depthsrc::mode() != 0 &&
+            mgpu::calibrator::scene_captures() > 0ull)
         {
-            const ULONGLONG now = GetTickCount64();
-            if (s.depth_hold_first == 0) s.depth_hold_first = now;
-            const bool dlss_eval = mgpu::calibrator::scene_captures() != 0ull;
-            const bool tap_on    = g_tap_state_game.load(std::memory_order_relaxed) == 1;
-            if (dlss_eval && tap_on)
+            mgpu::calibrator::table ct{};
+            if (mgpu::calibrator::read(ct) && ct.depth != 0ull)
             {
-                if (s.depth_hold_t0 == 0) s.depth_hold_t0 = now;
-                const unsigned long long held = now - s.depth_hold_t0;
-                if (held >= s.depth_hold_max_ms)
+                ID3D12Resource *cd = reinterpret_cast<ID3D12Resource *>((void *)(uintptr_t)ct.depth);
+                const D3D12_RESOURCE_DESC cdd = cd->GetDesc();
+                if (cdd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && cdd.SampleDesc.Count == 1u &&
+                    cdd.Width >= 64u && cdd.Height >= 64u)
                 {
-                    if (s.depth_fb_t0 == 0)
+                    switch (cdd.Format)
                     {
-                        s.depth_fb_t0 = now;
-                        depth_fallback_request();
-                        char hl[420];
-                        snprintf(hl, sizeof hl,
-                                 "[MGPU][R290] NO DEPTH in %llu s while the game's DLSS runs and the depth tap is on "
-                                 "(DepthHoldMax=%llu): the startup probe goes first, then this session arms WITHOUT depth. "
-                                 "DepthHoldMax=0 keeps the wait without a bound.",
-                                 held / 1000ull, s.depth_hold_max_ms / 1000ull);
-                        mgpu::diag::warn(hl);
+                    case DXGI_FORMAT_R32_TYPELESS:
+                    case DXGI_FORMAT_D32_FLOAT:
+                    case DXGI_FORMAT_R32_FLOAT:
+                    case DXGI_FORMAT_R32G8X24_TYPELESS:
+                    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+                    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+                        contract_depth_lane_fmt = DXGI_FORMAT_R32_FLOAT;
+                        break;
+                    case DXGI_FORMAT_R16_TYPELESS:
+                    case DXGI_FORMAT_D16_UNORM:
+                    case DXGI_FORMAT_R16_UNORM:
+                        contract_depth_lane_fmt = DXGI_FORMAT_R16_UNORM;
+                        break;
+                    default:
+                        break;
                     }
-                    if (ngx_probe_ran() || now - s.depth_fb_t0 >= 10000ull)
+                    if (contract_depth_lane_fmt != DXGI_FORMAT_UNKNOWN)
                     {
-                        s.depth_mode = 0; s.depth_fell_back = true;
-                        mgpu::diag::warn("[MGPU][R290] arming now WITHOUT depth for this session (Depth=0 for this arm only).");
+                        arm_depth_handle = ct.depth;
+                        depth_from_contract_arm = true;
+                        static bool s_contract_arm_said = false;
+                        if (!s_contract_arm_said)
+                        {
+                            s_contract_arm_said = true;
+                            char chl[320];
+                            snprintf(chl, sizeof chl,
+                                     "[MGPU][R376] Arming depth lane directly from game contract DepthSource=%d "
+                                     "(0x%llx, %ux%u srcFmt=%u -> laneFmt=%u) while ReShade tap is OFF.",
+                                     mgpu::depthsrc::mode(), ct.depth, (unsigned)cdd.Width, (unsigned)cdd.Height,
+                                     (unsigned)cdd.Format, (unsigned)contract_depth_lane_fmt);
+                            mgpu::diag::info(chl);
+                        }
                     }
                 }
             }
-            else if (!s.depth_hold_wait_said && now - s.depth_hold_first >= s.depth_hold_max_ms)
+        }
+        if (arm_depth_handle != 0) s.depth_hold_saw_depth = true;
+        if (s.depth_mode != 0 && arm_depth_handle == 0 && !s.depth_hold_saw_depth)
+        {
+            const ULONGLONG now = GetTickCount64();
+            if (s.depth_hold_first == 0) s.depth_hold_first = now;
+            if (bridge_output_active() && (now - s.depth_hold_first) >= 2500ull)
             {
-                s.depth_hold_wait_said = true;
-                char hl[420];
-                snprintf(hl, sizeof hl,
-                         "[MGPU][R290] NO DEPTH in %llu s and %s: the bridge stays held, as before 0.3.1 - nothing is "
-                         "started on this launch. Please send this ReShade.log.",
-                         (now - s.depth_hold_first) / 1000ull,
-                         !tap_on ? "the depth tap is not on (see the [R53] TAP line and the status screen)"
-                                 : "the game's DLSS is not evaluating");
-                mgpu::diag::warn(hl);
+                s.depth_mode = 0; s.depth_fell_back = true;
+                mgpu::diag::warn("[MGPU][BRIDGE] ',' active and no depth tap/contract arrived within 2.5 s -> "
+                                 "arming immediately WITHOUT depth so GPU 1 Fullscreen Upscale works right away!");
+            }
+            else if (s.depth_hold_max_ms != 0ull)
+            {
+                const bool dlss_eval = mgpu::calibrator::scene_captures() != 0ull;
+                const bool tap_on    = g_tap_state_game.load(std::memory_order_relaxed) == 1;
+                if (dlss_eval && tap_on)
+                {
+                    if (s.depth_hold_t0 == 0) s.depth_hold_t0 = now;
+                    const unsigned long long held = now - s.depth_hold_t0;
+                    if (held >= s.depth_hold_max_ms)
+                    {
+                        if (s.depth_fb_t0 == 0)
+                        {
+                            s.depth_fb_t0 = now;
+                            depth_fallback_request();
+                            char hl[420];
+                            snprintf(hl, sizeof hl,
+                                     "[MGPU][R290] NO DEPTH in %llu s while the game's DLSS runs and the depth tap is on "
+                                     "(DepthHoldMax=%llu): the startup probe goes first, then this session arms WITHOUT depth. "
+                                     "DepthHoldMax=0 keeps the wait without a bound.",
+                                     held / 1000ull, s.depth_hold_max_ms / 1000ull);
+                            mgpu::diag::warn(hl);
+                        }
+                        if (ngx_probe_ran() || now - s.depth_fb_t0 >= 10000ull)
+                        {
+                            s.depth_mode = 0; s.depth_fell_back = true;
+                            mgpu::diag::warn("[MGPU][R290] arming now WITHOUT depth for this session (Depth=0 for this arm only).");
+                        }
+                    }
+                }
+                else if (!s.depth_hold_wait_said && now - s.depth_hold_first >= s.depth_hold_max_ms)
+                {
+                    s.depth_hold_wait_said = true;
+                    char hl[420];
+                    snprintf(hl, sizeof hl,
+                             "[MGPU][R290] NO DEPTH in %llu s and %s: the bridge stays held, as before 0.3.1 - nothing is "
+                             "started on this launch. Please send this ReShade.log.",
+                             (now - s.depth_hold_first) / 1000ull,
+                             !tap_on ? "the depth tap is not on (see the [R53] TAP line and the status screen)"
+                                     : "the game's DLSS is not evaluating");
+                    mgpu::diag::warn(hl);
+                }
             }
         }
-        if (s.depth_mode != 0 && depth_handle == 0)
+        if (s.depth_mode != 0 && arm_depth_handle == 0)
         {
             ++s.depth_arm_waits;
             s.hold_lane = 1;                      // R146: live, this frame
@@ -21583,12 +23304,17 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         // R99: same handle for STABLE_NEED consecutive frames before we size
         // anything from it. The probe republishes on its own dump cadence, so
         // this costs a second or two and nothing else.
+        if (s.mvec_mode == 3 && s.mvec_hot_rearms > 0u)
+        {
+            const unsigned long long rh = s.mvec_rej_handle.load(std::memory_order_acquire);
+            if (rh != 0ull) mvec_handle = rh;
+        }
         if (s.mvec_mode == 3 && mvec_handle != 0)
         {
             if (mvec_handle == s.mvec_seen_handle) ++s.mvec_stable;
             else { s.mvec_seen_handle = mvec_handle; s.mvec_stable = 1; }
         }
-        const unsigned long long STABLE_NEED = 240ull;   // ~4 s at 60 fps
+        const unsigned long long STABLE_NEED = (s.mvec_hot_rearms > 0u) ? 4ull : 240ull;   // ~4 s initial, 4 frames on verified hot-rearm
         // R256: with the tap on (MVecTap=1, R254) a no-contract title CAN deliver
         // real vectors, so the arm holds for them exactly as it does on a
         // contract title, bounded by MVecHold. "Synthetic at once" is only for
@@ -21732,6 +23458,21 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
             mgpu::diag::warn(nv);
             s.mvec_mode = 1;
         }
+        if (mvec_handle != 0)
+        {
+            s.mvec_hold_first_ms = 0ull;
+        }
+        else if (s.mvec_mode == 3 && bridge_output_active() && !(mgpu::fg_xess3::available() && mgpu::fg_xess3::should_wrap_hwnd()))
+        {
+            const ULONGLONG now_mv = GetTickCount64();
+            if (s.mvec_hold_first_ms == 0ull) s.mvec_hold_first_ms = now_mv;
+            if ((now_mv - s.mvec_hold_first_ms) >= 3000ull)
+            {
+                s.mvec_mode = 1;
+                mgpu::diag::warn("[MGPU][BRIDGE] ',' active and no game MVs arrived within 3.0 s "
+                                 "(e.g. menu or proxy swapchain) -> arming immediately with MVec=1 (Optical-Flow/Upscale ready)!");
+            }
+        }
         if (s.mvec_mode == 3 && (mvec_handle == 0 || s.mvec_stable < STABLE_NEED))
         {
             // R280j: while the virtual-target module is deciding WITH EVIDENCE (a four-channel
@@ -21866,11 +23607,16 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         // Depth starts on its own 512 boundary because D3D12 placed footprints
         // require it, which is the same reason the colour payload starts at
         // SEAL_STRIDE rather than at sizeof(MgpuSeal).
-        if (s.depth_mode != 0 && depth_handle != 0)
+        if (s.depth_mode != 0 && arm_depth_handle != 0)
         {
             ID3D12Resource *dsrc =
-                reinterpret_cast<ID3D12Resource *>((void *)(uintptr_t)depth_handle);
-            const D3D12_RESOURCE_DESC dd = dsrc->GetDesc();
+                reinterpret_cast<ID3D12Resource *>((void *)(uintptr_t)arm_depth_handle);
+            D3D12_RESOURCE_DESC dd = dsrc->GetDesc();
+            if (depth_from_contract_arm && contract_depth_lane_fmt != DXGI_FORMAT_UNKNOWN)
+            {
+                dd.Format = contract_depth_lane_fmt;
+                dd.Flags = D3D12_RESOURCE_FLAG_NONE;
+            }
             s.depth_w = (unsigned)dd.Width;
             s.depth_h = (unsigned)dd.Height;
             s.depth_format = (unsigned)dd.Format;
@@ -21898,6 +23644,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
             s.mvec_w = (unsigned)md2.Width;
             s.mvec_h = (unsigned)md2.Height;
             s.mvec_format = (unsigned)md2.Format;
+            s.mvec_rej_handle.store(0ull, std::memory_order_relaxed);
             UINT mrows2 = 0; UINT64 mrowb2 = 0;
             gdev->GetCopyableFootprints(&md2, 0, 1, 0, &s.mvec_fp2,
                                         &mrows2, &mrowb2, &s.mvec_bytes2);
@@ -22267,6 +24014,8 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
             stream_release();
             return;
         }
+        s.last_seen = 0; s.skip_next_gap = false;
+        s.seen_fence_val = 0; s.seen_fence_at = 0;
         s.armed = true;
         if (s.signal_at == 2u && s.gfence != nullptr) s.sig_fence.store(s.gfence, std::memory_order_seq_cst);   // R409: open the gate
         // R270b. Off unless mgpu.ini says LaunchRecord=1 (the launcher writes it).
@@ -22538,6 +24287,43 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         }
     }
 
+    // Phase 1 (Briedis PhD): When armed on menu zero-field fallback (r336_fired) OR when the game switches
+    // render/DLSS resolution (e.g. menu 960x540 -> gameplay DLSS Quality 1280x720) causing >=20 consecutive
+    // size-rejects on real 3D MVs, trigger a clean hot-rearm to lock onto the new 3D MV resolution!
+    const bool wrong_menu_mvec = (s.mvec_mode == 3 &&
+                                  s.mvec_consec_size_rejects.load(std::memory_order_relaxed) >= 20u);
+    if ((s.r336_fired || wrong_menu_mvec) && s.mvec_hot_rearms < 8u && !s.mvec_hot_pending.load(std::memory_order_relaxed))
+    {
+        if (wrong_menu_mvec)
+        {
+            char hl[300];
+            snprintf(hl, sizeof hl,
+                     "[MGPU][PHASE1] MVec resolution changed (%ux%u fmt=%u -> %ux%u fmt=%u, consec_rej=%u, copies=%llu) -> requesting clean hot-rearm!",
+                     s.mvec_w, s.mvec_h, s.mvec_format,
+                     s.mvec_rej_w.load(std::memory_order_relaxed), s.mvec_rej_h.load(std::memory_order_relaxed),
+                     s.mvec_rej_fmt.load(std::memory_order_relaxed),
+                     s.mvec_consec_size_rejects.load(std::memory_order_relaxed),
+                     s.mvec_copies.load(std::memory_order_relaxed));
+            mgpu::diag::info(hl);
+            s.mvec_hot_pending.store(true, std::memory_order_release);
+        }
+        else if (mvec_handle != 0ull)
+        {
+            if (mvec_handle == s.mvec_hot_last_h) ++s.mvec_hot_stable;
+            else { s.mvec_hot_last_h = mvec_handle; s.mvec_hot_stable = 1u; }
+            if (s.mvec_hot_stable >= 15u)
+            {
+                char hl[260];
+                snprintf(hl, sizeof hl,
+                         "[MGPU][PHASE1] Late 3D Engine MVec 0x%llX stable for %u frames after menu fallback -> requesting clean hot-rearm (MVec=3)!",
+                         mvec_handle, s.mvec_hot_stable);
+                mgpu::diag::info(hl);
+                s.mvec_hot_pending.store(true, std::memory_order_release);
+            }
+        }
+        else { s.mvec_hot_stable = 0u; s.mvec_hot_last_h = 0ull; }
+    }
+
     if (s.produced > 0)
     {
         // L1: sample BEFORE the signal, so the reading is the backlog this
@@ -22687,6 +24473,36 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         }
     }
 
+    // v0.7.2: Guard GPU 0 CopyTextureRegion against mid-stream resolution/HDR format changes
+    // (e.g. toggling HDR10PQ in Cyberpunk switches fmt=28 -> fmt=10 scRGB mid-stream!).
+    // Without this guard, CopyTextureRegion fails with E_INVALIDARG and freezes the bridge overlay!
+    const D3D12_RESOURCE_DESC cur_sd = src->GetDesc();
+    static bool s_fmt_mismatch_hidden = false;
+    if ((UINT)cur_sd.Width != s.width || (UINT)cur_sd.Height != s.height ||
+        nr_linear_format(cur_sd.Format) != nr_linear_format(s.format))
+    {
+        if (!s_fmt_mismatch_hidden)
+        {
+            s_fmt_mismatch_hidden = true;
+            char mm[320];
+            snprintf(mm, sizeof mm,
+                     "[MGPU][HDR/RESIZE] Game backbuffer changed mid-stream (%ux%u fmt=%d -> %ux%u fmt=%d): "
+                     "pausing GPU 0 copy and hiding bridge overlay cleanly (zero E_INVALIDARG/freeze). "
+                     "Revert format or restart game to apply HDR/new resolution on the bridge.",
+                     s.width, s.height, (int)s.format,
+                     (UINT)cur_sd.Width, (UINT)cur_sd.Height, (int)cur_sd.Format);
+            mgpu::diag::warn(mm);
+            g_fmt_mismatch_hide.store(true, std::memory_order_release);
+        }
+        return;
+    }
+    if (s_fmt_mismatch_hidden)
+    {
+        s_fmt_mismatch_hidden = false;
+        g_fmt_mismatch_hide.store(false, std::memory_order_release);
+        mgpu::diag::info("[MGPU][HDR/RESIZE] Game backbuffer returned to armed format -> resuming MGPU Bridge cleanly.");
+    }
+
     const unsigned long long fi = s.produced + 1;
 
     // FAULT "drop": burn frame index 40 without writing anything for it. The
@@ -22714,6 +24530,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     seal.seal_version = SEAL_VERSION;
     seal.frame_index = fi;
     seal.qpc_submit = (unsigned long long)now.QuadPart;
+    mgpu::twarp::stamp_frame_mouse((uint64_t)fi);
     seal.payload_bytes = s.payload_bytes;
     seal.width = s.width;
     seal.height = s.height;
@@ -23031,9 +24848,13 @@ void stream_mvec_copy(void *cmd_list_v, unsigned long long mvec_handle)
         s.mvec_rej_w.store((unsigned)md.Width, std::memory_order_relaxed);
         s.mvec_rej_h.store((unsigned)md.Height, std::memory_order_relaxed);
         s.mvec_rej_fmt.store((unsigned)md.Format, std::memory_order_relaxed);
+        s.mvec_rej_handle.store(mvec_handle, std::memory_order_release);
         ++s.mvec_size_rejects;
+        ++s.mvec_consec_size_rejects;
         return;
     }
+    s.mvec_consec_size_rejects.store(0u, std::memory_order_relaxed);
+    s.mvec_rej_handle.store(0ull, std::memory_order_release);
 
     // R88: from the atomic mirror. produced is written under cs, which this
     // function no longer holds; a 64-bit read without one is a torn value
@@ -24109,6 +25930,61 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                 if (s.nr_have_prev && memcmp(sm, s.nr_prev, 1024) == 0) ++s.nr_same;
                 memcpy(s.nr_prev, sm, 1024);
                 s.nr_have_prev = true;
+                // v0.7.9: One-shot GPU 1 pixel brightness telemetry at frames 10 & 60 (verifies non-black HDR/SDR signal!)
+                if (s.nr_frames == 10ull || s.nr_frames == 60ull)
+                {
+                    auto f16_to_f32 = [](unsigned short h) -> float {
+                        unsigned sign = (h & 0x8000u) << 16;
+                        unsigned exp = (h >> 10) & 0x1Fu;
+                        unsigned mant = h & 0x03FFu;
+                        unsigned bits = 0u;
+                        if (exp == 0u) {
+                            if (mant == 0u) bits = sign;
+                            else {
+                                int e = -14;
+                                while ((mant & 0x0400u) == 0u) { mant <<= 1; --e; }
+                                mant &= 0x03FFu;
+                                bits = sign | ((unsigned)(e + 127) << 23) | (mant << 13);
+                            }
+                        } else if (exp == 31u) {
+                            bits = sign | 0x7F800000u | (mant << 13);
+                        } else {
+                            bits = sign | ((exp + 112u) << 23) | (mant << 13);
+                        }
+                        float f = 0.0f; memcpy(&f, &bits, 4); return f;
+                    };
+                    const DXGI_FORMAT sfmt = s.nr_fp.Footprint.Format;
+                    const unsigned sw = s.nr_fp.Footprint.Width;
+                    unsigned nz = 0u, tot = sw * 4u;
+                    double sum = 0.0, mn = 1e9, mx = -1e9;
+                    for (unsigned y = 0; y < 4u; ++y) {
+                        const unsigned char *row = sm + (size_t)y * 256u;
+                        for (unsigned x = 0; x < sw; ++x) {
+                            double lum = 0.0;
+                            if (sfmt == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+                                const unsigned short *p = (const unsigned short *)(row + (size_t)x * 8u);
+                                float r = f16_to_f32(p[0]), g = f16_to_f32(p[1]), b = f16_to_f32(p[2]);
+                                if (r == r && g == g && b == b) lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                            } else if (sfmt == DXGI_FORMAT_R10G10B10A2_UNORM) {
+                                unsigned v = 0; memcpy(&v, row + (size_t)x * 4u, 4);
+                                double r = (v & 1023u) / 1023.0, g = ((v >> 10) & 1023u) / 1023.0, b = ((v >> 20) & 1023u) / 1023.0;
+                                lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                            } else {
+                                double r = row[x * 4u + 0u] / 255.0, g = row[x * 4u + 1u] / 255.0, b = row[x * 4u + 2u] / 255.0;
+                                lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                            }
+                            if (lum > 1e-4) ++nz;
+                            sum += lum;
+                            if (lum < mn) mn = lum;
+                            if (lum > mx) mx = lum;
+                        }
+                    }
+                    char hmsg[240];
+                    snprintf(hmsg, sizeof hmsg,
+                             "[MGPU][HDR] GPU1 centre pixel verify (f=%llu fmt=%d): nonZero=%u/%u min=%.4f mean=%.4f max=%.4f",
+                             (unsigned long long)s.nr_frames, (int)sfmt, nz, tot, mn, (tot ? sum / tot : 0.0), mx);
+                    mgpu::diag::info(hmsg);
+                }
                 D3D12_RANGE nn{0, 0};
                 s.nr_read->Unmap(0, &nn);
             }
@@ -24811,6 +26687,8 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                 // R402 (LatSplit=1; absent: one relaxed load): the same frame's times, split by step. Read-only.
                 mgpu::latsplit::consumed((unsigned long long)got.frame_index, (unsigned long long)got.qpc_submit,
                                          (unsigned long long)s.seen_fence_at, (long long)now.QuadPart);
+                if (!mgpu::fg::on())
+                    mgpu::twarp::set_present_frame_phase((uint64_t)got.frame_index, (uint64_t)got.frame_index, 1.0f);
 
                 // L2: from the fence sighting, not from the record.
                 if (s.seen_fence_at != 0 && s.freq.QuadPart > 0)
@@ -24936,6 +26814,39 @@ void stream_poll()
             }
             s.vm_sampled_ms.store(now_ms, std::memory_order_relaxed);
         }
+    }
+
+    // Phase 1 (Briedis PhD): Bridge-thread clean hot-rearm to attach real 3D engine MVec lane across USB4!
+    // Must stop pacing thread BEFORE locking s.cs (exact same lock order as shutdown).
+    if (s.mvec_hot_pending.load(std::memory_order_acquire))
+    {
+        mgpu::fg::stop();
+        std::lock_guard<std::mutex> hlk(s.cs);
+        if (s.armed && s.mvec_hot_rearms < 8u &&
+            s.mvec_hot_pending.exchange(false, std::memory_order_acq_rel))
+        {
+            mgpu::diag::info("[MGPU][PHASE1] Hot-rearming GPU 0->GPU 1 ring with REAL 3D Engine Motion Vectors (MVec=3)...");
+            stream_release();
+            s.tried = false;
+            s.finished = false;
+            s.summarised = false;
+            s.produced = 0; s.produced_a.store(0, std::memory_order_release);
+            s.consumed = 0; s.gsignaled = 0; s.cq_issued = 0;
+            s.mvec_arm_waits = 0; s.mvec_stable = 0; s.mvec_seen_handle = 0; s.mvec_arm_logged = false;
+            s.mvec_copies.store(0, std::memory_order_relaxed);
+            s.mvec_size_rejects.store(0, std::memory_order_relaxed);
+            s.mvec_consec_size_rejects.store(0u, std::memory_order_relaxed);
+            s.depth_arm_waits = 0; s.depth_arm_logged = false;
+            s.mvec_hold_first_ms = 0ull;
+            s.r336_fired = false;
+            ++s.mvec_hot_rearms;
+            s.mvec_mode = 3;
+            s.passthrough = (!s.neural && ini_read_flag("Gpu1Passthrough"));
+            s.bind_meta = ini_read_flag("Gpu1BindMeta");
+            s.nr_tried = false; s.nr_ok = false;
+            s.requested = true;
+        }
+        return;
     }
 
     // unique_lock, not lock_guard, so the wait can happen with it released.
@@ -25186,7 +27097,7 @@ void stream_poll()
     // consumable. Not at arm time - the geometry is only trustworthy once a
     // seal has carried it across, and CreateFeature costs ~180 ms that would
     // otherwise be spent before we knew the stream worked at all.
-    if (s.neural && !s.nr_tried && s.consumed < completed)
+    if ((s.neural || s.passthrough) && !s.nr_tried && s.consumed < completed)
     {
         // V29. Only latched once the attempt actually reached NGX. A stale
         // session clears the latch below and comes back in ~120 frames.
@@ -25197,8 +27108,9 @@ void stream_poll()
             std::lock_guard<std::mutex> g(st().cs);
             ndev = st().device;
         }
-        s.nr_ok = (ndev != nullptr) && stream_nr_create(s, ndev);
-        if (mgpu::strace::on()) mgpu::strace::ev(mgpu::strace::R_BT, "stream-nr-create", s.nr_ok ? "ok" : "FAILED");   // R313
+        s.nr_ok = (ndev != nullptr) && (s.neural ? stream_nr_create(s, ndev)
+                                                 : stream_passthrough_create(s, ndev));
+        if (mgpu::strace::on()) mgpu::strace::ev(mgpu::strace::R_BT, s.neural ? "stream-nr-create" : "stream-pt-create", s.nr_ok ? "ok" : "FAILED");   // R313
 
         // V31. No retry, no stale-session special case. If CreateFeature
         // fails it fails the way it always has, and if it kills the process
@@ -25207,7 +27119,7 @@ void stream_poll()
         // initialised on this device (NR's create does that), it needs
         // s.tex_in[0] to exist so it can match its format, and if NR did not
         // come up there is nothing for SR to enlarge.
-        if (s.nr_ok && s.sr_on != 0u && ndev != nullptr)
+        if (s.neural && s.nr_ok && s.sr_on != 0u && ndev != nullptr)
         {
             if (!stream_sr_create(s, ndev))
             {
@@ -25221,7 +27133,7 @@ void stream_poll()
         // MVLowRes on because the vectors SR reads are the box's. The shipped
         // SR chain stays off (sr_ready false): the crop step drives this
         // feature. A failure falls back to crop + stretch.
-        if (s.nr_ok && s.vr_mode == 1u && s.vr_up != 0u && ndev != nullptr)
+        if (s.neural && s.nr_ok && s.vr_mode == 1u && s.vr_up != 0u && ndev != nullptr)
         {
             const unsigned keep_pct = s.sr_scale_pct, keep_mv = s.sr_mv_mode;
             s.sr_scale_pct = s.vr_pct;
@@ -25261,7 +27173,7 @@ void stream_poll()
         // Refused when a subrect is already set by hand - the calibration owns
         // the subrect while it runs, and silently fighting a deliberate setting
         // is how a run reports numbers nobody asked for.
-        if (s.nr_ok && s.cc_on != 0)
+        if (s.neural && s.nr_ok && s.cc_on != 0)
         {
             if (s.subrect_pct != 100u)
                 mgpu::diag::warn("[MGPU][CURVE] CostCurve=1 ignored: Subrect is set by hand and "
@@ -25570,7 +27482,7 @@ void stream_poll()
         // NR3: evaluate only 1 generated frame in N; the rest keep the last
         // output on screen (the same path as a superseded frame below).
         const bool fg_thin = fg_gen && mgpu::fgmap::thin_this();
-        const bool run_nr = s.nr_ok && newest && s.neural && !fg_thin;
+        const bool run_nr = s.nr_ok && newest && (s.neural || s.passthrough) && !fg_thin;
         if (!newest) ++s.nr_skipped;
         if (mgpu::t119::perf_active())
             mgpu::perf::job_begin(f, slot, completed, run_nr, newest, s.game_frames, s.slot_game_frame[slot]);   // R300e1
@@ -26747,31 +28659,32 @@ void stream_poll()
                 }
                 s.nr_last_eval_fi = gnow;   // B1: game frames, see above
                 const float mv_el = (float)mv_elapsed;
+                const float mv_el_frame = mv_el;
+                bool final_pass_ok = false;
+                bool cv_ran = false;
 
-                // ---- R102: the evaluated extent ----
-                //
-                // Computed here rather than at arm because s.width and s.height
-                // are only real once a seal has carried them across, and this
-                // is inside the branch where that is already true.
-                //
-                // Rounded DOWN to a multiple of 8 and floored at 64. An extent
-                // that is not a sane multiple risks measuring the model's
-                // internal tiling rather than its area, which is the one
-                // reading that would make the whole test uninterpretable.
-                //
-                // THE DEPTH AND MVEC SUBRECTS ARE DELIBERATELY NOT TOUCHED.
-                // Those describe the extent of VALID DATA IN THEIR OWN
-                // RESOURCE - depth really is 2560x1440 of depth - and whether
-                // the model expects them to co-shrink with the colour subrect
-                // or to stay native is not something this file knows. Guessing
-                // would put an unknown inside the one measurement that exists
-                // to remove one. So the test is run COLOUR-ONLY (Depth=0,
-                // MVec=0), which is sound because 2026-09-11 established the
-                // evaluate is invariant to those inputs: 15.049 with all three
-                // bound against 15.054 with colour alone. If the scaling law
-                // holds and this becomes a shipping lever, the correspondence
-                // question has to be answered before depth and vectors come
-                // back - and it is a separate question from this one.
+                if (s.passthrough && !s.neural)
+                {
+                    barrier(s.nl, s.tex_in[ii],
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    barrier(s.nl, s.tex_out,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COPY_DEST);
+                    s.nl->CopyResource(s.tex_out, s.tex_in[ii]);
+                    barrier(s.nl, s.tex_out,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    barrier(s.nl, s.tex_in[ii],
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    s.nr_final = s.tex_out;
+                    s.tex_in_show = s.tex_in[ii];
+                    final_pass_ok = true;
+                    ++s.nr_evals;
+                }
+                else
+                {
                 UINT ew = s.width, eh = s.height;
 
                 // Phase 1: the calibration owns the extent while it runs. Point
@@ -26849,7 +28762,6 @@ void stream_poll()
                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 }
 
-                bool final_pass_ok = false;
                 // R216: the scale modes this frame. Off, or a frame they do not
                 // apply to (a calibration or Subrect extent, or whole with
                 // Passes=1): the chain below is unchanged.
@@ -26932,7 +28844,6 @@ void stream_poll()
                 const bool p1f_odd = (s.p1f_frame & 1ull) != 0ull;
                 const bool p2f_on = (s.p2f_mode != 0u && s.p2r_on && !s.sr_ready);   // R215
                 const bool p2f_odd = (s.p2f_frame & 1ull) != 0ull;
-                const float mv_el_frame = mv_el;
                 s.ev_count = 0;
                 if (s.ev_ok) s.nl->EndQuery(s.evheap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
                 // R216: whole - the frame shrunk to the step's size for pass 1.
@@ -26951,7 +28862,6 @@ void stream_poll()
                 // frame's slot is used only if it still holds that game frame,
                 // has vectors, and is 3+ frames from being overwritten (the
                 // producer does not wait for us). Otherwise the default runs.
-                bool cv_ran = false;
                 if (mvec_here && mv_el_frame > 1.5f) ++s.cv_late;
                 if ((s.cv_nr != 0u || s.cv_sr == 2u) && s.cv_pso != nullptr && mvec_here &&
                     mv_el_frame > 1.5f)
@@ -28264,6 +30174,7 @@ void stream_poll()
                         mgpu::diag::error(line);
                     }
                 }
+                }
 
                 if (s.ts_ok) s.nl->EndQuery(s.tsheap, D3D12_QUERY_TYPE_TIMESTAMP, 3);
 
@@ -28290,6 +30201,8 @@ void stream_poll()
                     // R396 (FrameGen=5): this frame's vectors, depth and input colour are bound now, one evaluate before
                     // its neural output exists - the previous neural frame is pushed along them. Returns at once for
                     // every other generator. The fence is the copy queue's for this frame (null with the inline unpack).
+                    if (s.passthrough && !s.neural)
+                        mgpu::calibrator::override_scale(s.mvec_scale_x, s.mvec_scale_y);
                     mgpu::fg::stream_scale(s.mvec_scale_x, s.mvec_scale_y);   // R397: two stores; used only with FGMvScaleNow=1
                     mgpu::fg::forward_take(mvec_here ? s.tex_mvec_r[ii] : nullptr,
                                            depth_here ? s.tex_depth[ii] : nullptr, s.tex_in[ii], mv_el_frame, f,
@@ -28306,6 +30219,32 @@ void stream_poll()
                                      depth_here ? s.tex_depth[ii] : nullptr,
                                      mv_el_frame, f);
                     if (r388_f0 != 0) mgpu::fginstr::fg_recorded(r388_f0);
+                }
+                if (s.bind_meta && !mgpu::fg::on())
+                {
+                    const D3D12_RESOURCE_STATES meta_sr =
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                    if (depth_here && s.tex_depth[ii] != nullptr && s.tex_depth_meta != nullptr)
+                    {
+                        barrier(s.nl, s.tex_depth[ii], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        barrier(s.nl, s.tex_depth_meta, meta_sr, D3D12_RESOURCE_STATE_COPY_DEST);
+                        s.nl->CopyResource(s.tex_depth_meta, s.tex_depth[ii]);
+                        barrier(s.nl, s.tex_depth_meta, D3D12_RESOURCE_STATE_COPY_DEST, meta_sr);
+                        barrier(s.nl, s.tex_depth[ii], D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    }
+                    if (mvec_here && s.tex_mvec_r[ii] != nullptr && s.tex_mvec_meta != nullptr)
+                    {
+                        barrier(s.nl, s.tex_mvec_r[ii], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        barrier(s.nl, s.tex_mvec_meta, meta_sr, D3D12_RESOURCE_STATE_COPY_DEST);
+                        s.nl->CopyResource(s.tex_mvec_meta, s.tex_mvec_r[ii]);
+                        barrier(s.nl, s.tex_mvec_meta, D3D12_RESOURCE_STATE_COPY_DEST, meta_sr);
+                        barrier(s.nl, s.tex_mvec_r[ii], D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    }
                 }
                 if (!s.profile)
                 {
@@ -28325,7 +30264,10 @@ void stream_poll()
                 sd.pResource = s.nr_read;
                 sd.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
                 sd.PlacedFootprint = s.nr_fp;
-                D3D12_BOX box{ 0, 0, 0, 64, 4, 1 };
+                const UINT nr_w = s.nr_fp.Footprint.Width ? s.nr_fp.Footprint.Width : 32u;
+                const UINT nr_cx = (s.width > nr_w) ? (s.width / 2u - nr_w / 2u) : 0u;
+                const UINT nr_cy = (s.height > 4u) ? (s.height / 2u - 2u) : 0u;
+                D3D12_BOX box{ nr_cx, nr_cy, 0, nr_cx + nr_w, nr_cy + 4u, 1 };
                 s.nl->CopyTextureRegion(&sd, 0, 0, 0, &ss, &box);
                 if (s.sc_on != 0u && s.sc_read != nullptr)   // R338: the centre 64x64 of the output, same list, no wait
                 {
@@ -28466,6 +30408,8 @@ void stream_poll()
                     r388_hold.begin();
                 }
                 if (mgpu::t119::perf_active()) mgpu::perf::job_done();   // R300e1
+                if (wr == WAIT_OBJECT_0)
+                    mgpu::dataset_rec::harvest_ready();
                 if (wr != WAIT_OBJECT_0)
                 {
                     h = E_FAIL;
@@ -28703,7 +30647,7 @@ void stream_poll()
         }
         }
 
-        if (s.neural)
+        if (s.neural || s.passthrough)
         {
             snprintf(line, sizeof line,
                      "[MGPU][P4.1] neural stage: %s | passes=%u | evaluates=%llu (=%llu frames "
@@ -28962,7 +30906,7 @@ void stream_poll()
                 mgpu::diag::info(ql);
             }
         }
-        else if (s.neural)
+        else if (s.neural || s.passthrough)
             mgpu::diag::warn("[MGPU][P2.2] no GPU timings collected - the query heap did not "
                              "come up, or the neural stage did not. The transport result above "
                              "stands; there is simply no profile for this run.");

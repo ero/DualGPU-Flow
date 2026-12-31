@@ -41,6 +41,7 @@
 #include <cstring>    // R137: strstr, to spot the depth tap by its effect name.
 #include <cwchar>     // R142: wcsrchr, to split our own module path for [R142].
 #include <atomic>     // R138: the present counter and the said-once flags.
+#include <mutex>      // Gpu1BindMeta cache lock
 #include <chrono>     // T1.1 FrameCap (FrameCap line present only)
 #include <thread>     // T1.1 FrameCap
 
@@ -68,7 +69,7 @@
 // R141: the log must say which build wrote it. 0.2.5 + R210 + R208 (FP16, off).
 // R369: bumped to 0.5.1. It was NOT bumped for 0.5.0 - every 0.5.0 log says "MGPU Bridge 0.4.0" (the
 // R173 hazard above, again; the first 0.5.0 report quoted it).
-#define MGPU_VERSION_STR "0.6.0"
+#define MGPU_VERSION_STR "1.1.8"
 
 
 // ---- P6.4: the overlay panel ----
@@ -138,9 +139,9 @@
 #include "startup_trace.hpp" // R313
 #include "worker.hpp"
 
-extern "C" __declspec(dllexport) const char *NAME = "MGPU Bridge";
+extern "C" __declspec(dllexport) const char *NAME = "DualGPU Flow (StatFusion-DP4a)";
 extern "C" __declspec(dllexport) const char *DESCRIPTION =
-    "Cross-Adapter Bridge P0: second ReShade effect runtime on a second GPU";
+    "Dual-GPU FrameGen (StatFusion-DP4a), Smooth 3D FrameWarp & Upscaling on GPU 1 | [,] Fullscreen [Num 0] Menu [Num 1] Guide";
 
 #define MGPU_STR2(s) #s
 #define MGPU_STR(s) MGPU_STR2(s)
@@ -3435,6 +3436,151 @@ static void on_init_effect_runtime(reshade::api::effect_runtime *runtime)
 // stale pointer here is a real hazard rather than a tidiness question. Cleared
 // by identity: whichever slot holds this pointer loses it, and the pending
 // value goes with it so a resize cannot deliver a toggle to a dead runtime.
+struct gpu1_meta_cache
+{
+    std::mutex mtx;
+    unsigned long long gen = 0ull;
+    reshade::api::effect_runtime *rt = nullptr;
+    reshade::api::device *dev = nullptr;
+    reshade::api::resource_view depth_srv{ 0 };
+    reshade::api::resource_view mvec_srv{ 0 };
+};
+static gpu1_meta_cache g_meta_cache;
+
+static reshade::api::format dxgi_to_reshade_depth_srv(unsigned fmt)
+{
+    switch (fmt)
+    {
+    case 20: // DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+    case 19: // DXGI_FORMAT_R32G8X24_TYPELESS
+    case 21: // DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+        return reshade::api::format::r32_float_x8_uint;
+    case 40: // DXGI_FORMAT_D32_FLOAT
+    case 39: // DXGI_FORMAT_R32_TYPELESS
+    case 41: // DXGI_FORMAT_R32_FLOAT
+        return reshade::api::format::r32_float;
+    case 45: // DXGI_FORMAT_D24_UNORM_S8_UINT
+    case 44: // DXGI_FORMAT_R24G8_TYPELESS
+    case 46: // DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+        return reshade::api::format::r24_unorm_x8_uint;
+    case 55: // DXGI_FORMAT_D16_UNORM
+    case 53: // DXGI_FORMAT_R16_TYPELESS
+    case 56: // DXGI_FORMAT_R16_UNORM
+        return reshade::api::format::r16_unorm;
+    default:
+        return static_cast<reshade::api::format>(fmt);
+    }
+}
+
+static reshade::api::format dxgi_to_reshade_mvec_srv(unsigned fmt)
+{
+    switch (fmt)
+    {
+    case 34: // DXGI_FORMAT_R16G16_FLOAT
+        return reshade::api::format::r16g16_float;
+    case 16: // DXGI_FORMAT_R32G32_FLOAT
+        return reshade::api::format::r32g32_float;
+    case 10: // DXGI_FORMAT_R16G16B16A16_FLOAT
+        return reshade::api::format::r16g16b16a16_float;
+    case 2:  // DXGI_FORMAT_R32G32B32A32_FLOAT
+        return reshade::api::format::r32g32b32a32_float;
+    case 37: // DXGI_FORMAT_R16G16_SNORM
+        return reshade::api::format::r16g16_snorm;
+    default:
+        return static_cast<reshade::api::format>(fmt);
+    }
+}
+
+static void release_meta_cache_locked(reshade::api::effect_runtime *unbind_rt)
+{
+    if (unbind_rt != nullptr)
+    {
+        if (g_meta_cache.depth_srv.handle != 0)
+            unbind_rt->update_texture_bindings("DEPTH", { 0 }, { 0 });
+        if (g_meta_cache.mvec_srv.handle != 0)
+            unbind_rt->update_texture_bindings("TEXMOTIONVECTORS", { 0 }, { 0 });
+    }
+    if (g_meta_cache.dev != nullptr)
+    {
+        if (g_meta_cache.depth_srv.handle != 0)
+            g_meta_cache.dev->destroy_resource_view(g_meta_cache.depth_srv);
+        if (g_meta_cache.mvec_srv.handle != 0)
+            g_meta_cache.dev->destroy_resource_view(g_meta_cache.mvec_srv);
+    }
+    g_meta_cache.depth_srv = { 0 };
+    g_meta_cache.mvec_srv = { 0 };
+    g_meta_cache.rt = nullptr;
+    g_meta_cache.dev = nullptr;
+}
+
+static void on_reshade_begin_effects(reshade::api::effect_runtime *runtime,
+                                     reshade::api::command_list *,
+                                     reshade::api::resource_view,
+                                     reshade::api::resource_view)
+{
+    if (runtime == nullptr || runtime != g_rt_bridge.load(std::memory_order_relaxed))
+        return;
+
+    unsigned long long gen = 0ull;
+    void *d_res = nullptr;
+    void *m_res = nullptr;
+    unsigned d_fmt = 0u;
+    unsigned m_fmt = 0u;
+    (void)mgpu::gpu1::gpu1_meta_get(gen, d_res, d_fmt, m_res, m_fmt);
+
+    std::lock_guard<std::mutex> lk(g_meta_cache.mtx);
+    if (gen == g_meta_cache.gen && runtime == g_meta_cache.rt)
+        return;
+
+    release_meta_cache_locked((runtime == g_meta_cache.rt) ? runtime : nullptr);
+    g_meta_cache.gen = gen;
+    g_meta_cache.rt = runtime;
+
+    reshade::api::device *dev = runtime->get_device();
+    g_meta_cache.dev = dev;
+    if (dev == nullptr || (d_res == nullptr && m_res == nullptr))
+        return;
+
+    bool bound_d = false;
+    bool bound_m = false;
+    if (d_res != nullptr && d_fmt != 0u)
+    {
+        const reshade::api::format rf = dxgi_to_reshade_depth_srv(d_fmt);
+        const reshade::api::resource_view_desc desc(
+            reshade::api::resource_view_type::texture_2d, rf, 0u, 1u, 0u, 1u);
+        if (dev->create_resource_view(
+                reshade::api::resource{ reinterpret_cast<uintptr_t>(d_res) },
+                reshade::api::resource_usage::shader_resource,
+                desc, &g_meta_cache.depth_srv) &&
+            g_meta_cache.depth_srv.handle != 0)
+        {
+            runtime->update_texture_bindings("DEPTH", g_meta_cache.depth_srv, g_meta_cache.depth_srv);
+            bound_d = true;
+        }
+    }
+    if (m_res != nullptr && m_fmt != 0u)
+    {
+        const reshade::api::format rf = dxgi_to_reshade_mvec_srv(m_fmt);
+        const reshade::api::resource_view_desc desc(
+            reshade::api::resource_view_type::texture_2d, rf, 0u, 1u, 0u, 1u);
+        if (dev->create_resource_view(
+                reshade::api::resource{ reinterpret_cast<uintptr_t>(m_res) },
+                reshade::api::resource_usage::shader_resource,
+                desc, &g_meta_cache.mvec_srv) &&
+            g_meta_cache.mvec_srv.handle != 0)
+        {
+            runtime->update_texture_bindings("TEXMOTIONVECTORS", g_meta_cache.mvec_srv, g_meta_cache.mvec_srv);
+            bound_m = true;
+        }
+    }
+
+    char msg[256];
+    snprintf(msg, sizeof msg,
+             "[MGPU][META] Bound GPU-1 metadata to ReShade2 (gen=%llu): DEPTH=%s(dxgi=%u) TEXMOTIONVECTORS=%s(dxgi=%u)",
+             gen, bound_d ? "yes" : "no", d_fmt, bound_m ? "yes" : "no", m_fmt);
+    mgpu::diag::info(msg);
+}
+
 static void on_destroy_effect_runtime(reshade::api::effect_runtime *runtime)
 {
     if (runtime == nullptr) return;
@@ -3463,6 +3609,15 @@ static void on_destroy_effect_runtime(reshade::api::effect_runtime *runtime)
         g_ov_echo_bridge.store(false, std::memory_order_relaxed);
     }
 
+    {
+        std::lock_guard<std::mutex> lk(g_meta_cache.mtx);
+        if (g_meta_cache.rt == runtime)
+        {
+            release_meta_cache_locked(runtime);
+            g_meta_cache.gen = 0ull;
+        }
+    }
+
     mgpu::live_panel::runtime_destroyed(runtime);   // PanelOverPicture; off: returns at once
 }
 
@@ -3479,7 +3634,7 @@ static void on_destroy_effect_runtime(reshade::api::effect_runtime *runtime)
 static bool on_reshade_open_overlay(reshade::api::effect_runtime *runtime, bool open,
                                     reshade::api::input_source source)
 {
-    if (mgpu::gpu1::dcomp_overlay_mode())
+    if (mgpu::gpu1::dcomp_overlay_mode() || mgpu::gpu1::gpu1_upscale_mode())
     {
         // PanelOverPicture (N01950, live_panel.cpp). Off: straight through to
         // the shipped two lines below (V65).
@@ -3696,7 +3851,7 @@ static void on_present(reshade::api::command_queue *queue,
     // it. The runtime POINTER still comes from R160's re-latch and from
     // init_effect_runtime; only the moment of the call moved.
     if (swapchain != nullptr && (mgpu::gpu1::dcomp_explicit_off_single_display() ||
-                                 (mgpu::live_panel::on() && mgpu::gpu1::dcomp_overlay_mode())))   // PanelOverPicture; key first - off never asks the mode here
+                                 (mgpu::live_panel::on() && (mgpu::gpu1::dcomp_overlay_mode() || mgpu::gpu1::gpu1_upscale_mode()))))   // PanelOverPicture; key first - off never asks the mode here
     {
         reshade::api::device *pd = swapchain->get_device();
         if (pd != nullptr && pd->get_api() == reshade::api::device_api::d3d12)
@@ -3714,8 +3869,43 @@ static void on_present(reshade::api::command_queue *queue,
                 // drawn over the neural frame (R293 guard inside). This Present is
                 // the game chain's, so the call is on that runtime's own thread.
                 if (p_is_game)
-                    mgpu::live_panel::block_game_input(
-                        (reshade::api::effect_runtime *)g_rt_game.load(std::memory_order_relaxed));
+                {
+                    auto *grt = (reshade::api::effect_runtime *)g_rt_game.load(std::memory_order_relaxed);
+                    mgpu::live_panel::block_game_input(grt);
+
+                    // v0.6.1 Zero-Freeze Watchdog: if the user Alt-Tabs or toggles ReShade effects
+                    // off (or a preset reload drops MGPU_DepthTap), ReShade skips finish_effects()
+                    // and the GPU 1 bridge visual would freeze on the last frame forever!
+                    if (grt != nullptr && mgpu::gpu1::stream_producing())
+                    {
+                        static unsigned long long s_last_fx_seen = 0ull;
+                        static unsigned           s_dry_presents = 0u;
+                        static unsigned           s_recoveries   = 0u;
+                        const unsigned long long  fx_now = mgpu::gpu1::game_effects_frames();
+                        if (fx_now != s_last_fx_seen)
+                        {
+                            s_last_fx_seen = fx_now;
+                            s_dry_presents = 0u;
+                        }
+                        else if (!grt->get_effects_state() || ++s_dry_presents >= 20u)
+                        {
+                            s_dry_presents = 0u;
+                            if (!grt->get_effects_state())
+                                grt->set_effects_state(true);
+                            grt->enumerate_techniques(nullptr, [](reshade::api::effect_runtime *r, reshade::api::effect_technique t, void *) {
+                                char tname[128] = {}; size_t sz = sizeof(tname);
+                                r->get_technique_name(t, tname, &sz);
+                                if (strstr(tname, "MGPU_DepthTap") != nullptr)
+                                    r->set_technique_state(t, true);
+                            }, nullptr);
+                            if (s_recoveries < 12u)
+                            {
+                                ++s_recoveries;
+                                mgpu::diag::warn("[MGPU][WATCHDOG] Game finish_effects stalled while stream armed (Alt-Tab/preset/effects toggle) -> re-enabled effects + MGPU_DepthTap to prevent frozen bridge view.");
+                            }
+                        }
+                    }
+                }
 
                 std::atomic<int>  &pend = p_is_game ? g_ov_pend_game : g_ov_pend_bridge;
                 std::atomic<bool> &echo = p_is_game ? g_ov_echo_game : g_ov_echo_bridge;
@@ -3723,7 +3913,8 @@ static void on_present(reshade::api::command_queue *queue,
                 // PanelOverPicture: on the GPU 1 side the panel needs the runtime
                 // whose swapchain IS the neural picture (no window), which is not
                 // always R158's bridge slot. Off: R158's slot, as shipped.
-                const bool live_mode = mgpu::live_panel::on() && mgpu::gpu1::dcomp_overlay_mode();
+                const bool live_mode = mgpu::live_panel::on() &&
+                    (mgpu::gpu1::dcomp_overlay_mode() || mgpu::gpu1::gpu1_upscale_mode());
                 void *bslot = g_rt_bridge.load(std::memory_order_relaxed);
                 void *target = p_is_game ? g_rt_game.load(std::memory_order_relaxed)
                                          : (live_mode ? mgpu::live_panel::host_target(bslot) : bslot);
@@ -4651,6 +4842,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
         reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
         // P1.5: capture one real frame. Registered last because it is the only
         // subscription that acts on the game's own command list.
+        reshade::register_event<reshade::addon_event::reshade_begin_effects>(
+            on_reshade_begin_effects);
         reshade::register_event<reshade::addon_event::reshade_finish_effects>(
             on_reshade_finish_effects);
         // L3: see stream_on_present. Registered unconditionally; the add-on
